@@ -953,29 +953,71 @@ def normalize_historical_sales_frame(source_frame):
     df_history['Live_Amount'] = 0.0
     df_history.loc[df_history['Cleaned_Payment_Status'] == 'Live', 'Live_Amount'] = df_history['Parsed_Amount']
 
-    # Historical Date values are supplied as UK dd/mm/yyyy text. Parse them
-    # day-first so January–December reporting remains in the correct month.
-    df_history['Parsed_Date'] = pd.to_datetime(
-        df_history['Date'], errors='coerce', dayfirst=True
+    # Historical Date cells contain mixed formats: Google Sheets may return
+    # ISO-formatted dates for date cells while manually-entered values remain
+    # UK dd/mm/yyyy text. format='mixed' prevents pandas from inferring one
+    # format for the entire column and dropping/misreading the text-date rows.
+    historical_date_values = df_history['Date']
+    parsed_historical_dates = pd.to_datetime(
+        historical_date_values, errors='coerce', dayfirst=True, format='mixed'
     )
-    df_history = df_history.dropna(subset=['Parsed_Date']).copy()
+    # Some spreadsheet exports expose date cells as raw Excel/Google Sheets
+    # serial numbers rather than formatted date strings. Convert those serials
+    # explicitly (1899-12-30 is the spreadsheet date origin).
+    numeric_date_values = pd.to_numeric(historical_date_values, errors='coerce')
+    numeric_date_mask = numeric_date_values.notna()
+    if numeric_date_mask.any():
+        parsed_historical_dates.loc[numeric_date_mask] = pd.to_datetime(
+            numeric_date_values.loc[numeric_date_mask],
+            unit='D', origin='1899-12-30', errors='coerce'
+        )
+    df_history['Parsed_Date'] = parsed_historical_dates
 
-    # Keep only 2021–2025 here. The existing sales worksheet remains the sole
-    # source for 2026 records, preventing any overlap between the two sources.
-    df_history = df_history[
-        (df_history['Parsed_Date'] >= pd.Timestamp('2021-01-01'))
-        & (df_history['Parsed_Date'] < pd.Timestamp('2026-01-01'))
-    ].copy()
+    # The historical Month field is the authoritative reporting month. Its
+    # labels include variations such as 'Nov -2021', 'Nov-2022', 'Sept-2025'
+    # and leading/non-breaking spaces, so normalize and parse the month token
+    # directly rather than relying on date-format inference.
+    month_text = (
+        df_history['Month'].astype(str)
+        .str.replace(chr(0xFEFF), '', regex=False)
+        .str.replace(chr(0x00A0), ' ', regex=False)
+        .str.strip()
+        .str.replace(r'\s*[-–—]\s*', '-', regex=True)
+    )
+    month_parts = month_text.str.extract(r'^([A-Za-z]+)-(\d{4})$')
+    month_number = month_parts[0].str[:3].str.lower().map({
+        'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
+        'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12,
+    })
+    df_history['Parsed_Month'] = pd.to_datetime({
+        'year': pd.to_numeric(month_parts[1], errors='coerce'),
+        'month': month_number,
+        'day': 1,
+    }, errors='coerce')
 
-    df_history['Parsed_Month'] = pd.to_datetime(df_history['Month'], errors='coerce')
+    # Fallback for any month cells already stored as actual date values or in
+    # another recognizable date representation.
     missing_h_months = df_history['Parsed_Month'].isna()
     if missing_h_months.any():
         df_history.loc[missing_h_months, 'Parsed_Month'] = pd.to_datetime(
-            df_history.loc[missing_h_months, 'Month'], dayfirst=True, errors='coerce'
+            month_text.loc[missing_h_months], errors='coerce', format='mixed'
         )
+
+    # Keep only 2021–2025 based on the reporting Month field. The two 2026
+    # overlap rows in the historical worksheet are therefore excluded, while
+    # every valid historical month is retained regardless of Date formatting.
+    df_history = df_history[
+        df_history['Parsed_Month'].dt.year.between(2021, 2025)
+    ].copy()
+    df_history = df_history.dropna(subset=['Parsed_Date']).copy()
 
     df_history['Day_Display'] = df_history['Parsed_Date'].dt.strftime('%Y-%m-%d')
     df_history['Month_Display'] = df_history['Parsed_Month'].dt.strftime('%b %Y')
+    # Historical monthly reporting follows the source Month column; the Date
+    # field can contain legacy entry dates that do not match the reporting month.
+    df_history['Sales_Summary_Month'] = (
+        df_history['Parsed_Month'].dt.to_period('M').dt.to_timestamp()
+    )
     df_history['Agent'] = (
         df_history['Agent'].astype(str).str.strip().str.title()
         .replace(['Nan', 'None', ''], 'Unassigned')
@@ -1111,6 +1153,12 @@ def fetch_dashboard_data():
     # The 2026 Sales worksheet above is left unchanged. Historical data is
     # normalized separately with the same Payment / Welcome classification.
     df_s_2026 = df_s.copy()
+    # Preserve the existing 2026 monthly grouping exactly as before: use the
+    # parsed transaction Date for its monthly sales summary.
+    df_s_2026['Sales_Summary_Month'] = (
+        pd.to_datetime(df_s_2026['Parsed_Date'], errors='coerce')
+        .dt.to_period('M').dt.to_timestamp()
+    )
     df_s_history_raw = load_historical_sales_worksheet(ss)
     df_s_history = normalize_historical_sales_frame(df_s_history_raw)
 
@@ -1491,7 +1539,7 @@ if is_ready:
             # Use the same eligible rows and status logic as the Sales Verification KPI cards.
             monthly_source = df_s_filtered[df_s_filtered["Agent"].notna()].copy()
             monthly_source["Summary_Month"] = (
-                pd.to_datetime(monthly_source["Parsed_Date"], errors="coerce")
+                pd.to_datetime(monthly_source["Sales_Summary_Month"], errors="coerce")
                 .dt.to_period("M")
                 .dt.to_timestamp()
             )
