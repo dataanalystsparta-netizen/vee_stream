@@ -865,22 +865,39 @@ def load_historical_sales_worksheet(spreadsheet):
         else:
             selected_columns.append((column, position))
 
-    # Optional phone lookup is used only to decide whether a 2026 transaction
-    # has a sale in the 2021–2025 history. It is kept separate from Clean_Phone,
-    # which intentionally remains blank for historical lead-conversion matching.
-    historical_phone_headers = [
-        "PhoneNo.", "PhoneNo", "Phone No.", "Phone No", "Phone Number", "Phone"
+    # Phone identifiers are required for accurate repeat-sale detection across
+    # BOTH source datasets (2021–2025 historical sales and 2026 Sales). Historical
+    # phone columns are deliberately kept separate from Clean_Phone, which stays
+    # blank so old transactions cannot be matched into the 2026 Leads cohort.
+    historical_phone_aliases = [
+        "PhoneNo.", "PhoneNo", "Phone No.", "Phone No", "Phone Number",
+        "Phone", "Mobile No.", "Mobile No", "Mobile Number", "Mobile",
+        "Contact Number", "Contact No.", "Contact No", "Telephone", "Tel No",
     ]
-    historical_phone_position = next(
-        (
-            header_positions.get(normalize_header(candidate))
-            for candidate in historical_phone_headers
-            if header_positions.get(normalize_header(candidate)) is not None
-        ),
-        None,
-    )
-    if historical_phone_position is not None:
-        selected_columns.append(("Repeat_Check_Raw", historical_phone_position))
+    historical_phone_positions = []
+    for candidate in historical_phone_aliases:
+        position = header_positions.get(normalize_header(candidate))
+        if position is not None and position not in historical_phone_positions:
+            historical_phone_positions.append(position)
+
+    # Also recognise sensible variations such as 'Customer Mobile Number' or
+    # 'Primary Contact Number' without downloading unrelated customer fields.
+    import re
+    for position, header in enumerate(headers, start=1):
+        normalized = normalize_header(header)
+        looks_like_phone = (
+            re.search(r"\b(phone|mobile|telephone)\b", normalized) is not None
+            or re.search(r"\bcontact\s*(number|no)\b", normalized) is not None
+            or re.search(r"\btel\s*(number|no)\b", normalized) is not None
+        )
+        if looks_like_phone and position not in historical_phone_positions:
+            historical_phone_positions.append(position)
+
+    repeat_raw_columns = []
+    for phone_index, position in enumerate(historical_phone_positions, start=1):
+        raw_column_name = f"Repeat_Check_Raw_{phone_index}"
+        selected_columns.append((raw_column_name, position))
+        repeat_raw_columns.append(raw_column_name)
 
     if missing_required:
         raise RuntimeError(
@@ -914,17 +931,18 @@ def load_historical_sales_worksheet(spreadsheet):
         max_rows = max(max_rows, len(values))
 
     if max_rows == 0:
-        return pd.DataFrame(columns=requested_columns)
+        return pd.DataFrame(columns=requested_columns + repeat_raw_columns)
 
     for column_name in column_data:
         column_data[column_name].extend([""] * (max_rows - len(column_data[column_name])))
     for column_name in requested_columns:
         if column_name not in column_data:
             column_data[column_name] = [""] * max_rows
-    if "Repeat_Check_Raw" not in column_data:
-        column_data["Repeat_Check_Raw"] = [""] * max_rows
+    for column_name in repeat_raw_columns:
+        if column_name not in column_data:
+            column_data[column_name] = [""] * max_rows
 
-    return pd.DataFrame(column_data, columns=requested_columns + ["Repeat_Check_Raw"])
+    return pd.DataFrame(column_data, columns=requested_columns + repeat_raw_columns)
 
 
 def normalize_historical_sales_frame(source_frame):
@@ -1043,12 +1061,22 @@ def normalize_historical_sales_frame(source_frame):
 
     # There is no 2021–2025 Leads cohort in this workbook. Keep historical
     # transactions out of the existing 2026 lead-matching logic, but retain a
-    # separate normalized phone solely for identifying repeat sales.
+    # separate normalized phone solely for identifying repeat sales. Some
+    # historical exports have more than one phone/mobile/contact column, so use
+    # the first nonblank normalized value in each row rather than relying on a
+    # single hard-coded header.
     df_history['Clean_Phone'] = ""
-    if 'Repeat_Check_Raw' in df_history.columns:
-        df_history['Repeat_Check_Phone'] = normalize_phone_string(df_history['Repeat_Check_Raw'])
-    else:
-        df_history['Repeat_Check_Phone'] = ""
+    repeat_raw_columns = [
+        column for column in df_history.columns
+        if column == 'Repeat_Check_Raw' or column.startswith('Repeat_Check_Raw_')
+    ]
+    repeat_phone = pd.Series('', index=df_history.index, dtype='object')
+    for raw_column in repeat_raw_columns:
+        candidate_phone = normalize_phone_string(df_history[raw_column])
+        candidate_phone = candidate_phone.replace({'nan': '', 'None': ''})
+        use_candidate = repeat_phone.eq('') & candidate_phone.ne('')
+        repeat_phone.loc[use_candidate] = candidate_phone.loc[use_candidate]
+    df_history['Repeat_Check_Phone'] = repeat_phone
 
     return df_history.reset_index(drop=True)
 
@@ -1189,9 +1217,11 @@ def fetch_dashboard_data():
     df_s_history = normalize_historical_sales_frame(df_s_history_raw)
     df_s_history['Is_2026_Sales'] = False
 
-    # Count only earlier accepted/live sales as proof that a customer was
-    # previously sold. Historical phones are sourced separately and do NOT
-    # populate Clean_Phone, so the existing lead matching remains 2026-only.
+    # Build one chronological customer-sales history from BOTH datasets:
+    # 2021–2025 historical rows plus every 2026 Sales-sheet row. Count only
+    # earlier accepted/live transactions as proof of a previous completed sale.
+    # Historical Repeat_Check_Phone values are used here, while Clean_Phone stays
+    # blank on historical rows so existing lead matching remains 2026-only.
     history_repeat = df_s_history[
         ['Repeat_Check_Phone', 'Parsed_Date', 'Cleaned_Payment_Status']
     ].copy()
@@ -1893,7 +1923,7 @@ if is_ready:
         # ==============================================================================
         section_header(
             "Sales Classification",
-            "Every 2026 Sales worksheet transaction is assigned to one mutually exclusive category.",
+            "Every 2026 Sales transaction is classified using the complete 2021–2026 customer sales history.",
         )
 
         df_class_sales_all = df_sales[
@@ -1965,22 +1995,41 @@ if is_ready:
             category_order = ['Leads', 'New Sale', 'Renewal', 'Manual Paid']
             category_counts = df_class_sales_filtered['Sale_Category'].value_counts().to_dict()
 
-            hist_phone_available = (
-                df_sales.loc[
-                    ~df_sales.get('Is_2026_Sales', pd.Series(False, index=df_sales.index)).fillna(False),
-                    'Repeat_Check_Phone'
-                ].fillna('').astype(str).ne('').any()
-                if 'Repeat_Check_Phone' in df_sales.columns else False
+            historical_class_mask = ~df_sales.get(
+                'Is_2026_Sales', pd.Series(False, index=df_sales.index)
+            ).fillna(False)
+            historical_rows_scanned = int(historical_class_mask.sum())
+            historical_phone_rows = (
+                int(df_sales.loc[historical_class_mask, 'Repeat_Check_Phone']
+                    .fillna('').astype(str).ne('').sum())
+                if 'Repeat_Check_Phone' in df_sales.columns else 0
             )
-            if hist_phone_available:
+            historical_live_phone_rows = int((
+                historical_class_mask
+                & df_sales.get('Cleaned_Payment_Status', pd.Series('', index=df_sales.index)).eq('Live')
+                & df_sales.get('Repeat_Check_Phone', pd.Series('', index=df_sales.index)).fillna('').astype(str).ne('')
+            ).sum())
+            historical_unique_phones = (
+                int(df_sales.loc[historical_class_mask, 'Repeat_Check_Phone']
+                    .fillna('').astype(str).replace('', np.nan).nunique())
+                if 'Repeat_Check_Phone' in df_sales.columns else 0
+            )
+            if historical_phone_rows:
                 st.caption(
-                    "Repeat-sale detection checks earlier accepted/live sales in the available 2021–2025 history plus 2026. "
-                    "The existing lead-conversion matching remains 2026-only."
+                    f"Repeat-sale lookup uses the combined 2021–2026 history: "
+                    f"{historical_rows_scanned:,} historical (2021–2025) transactions scanned, "
+                    f"{historical_phone_rows:,} with usable phone numbers, "
+                    f"{historical_live_phone_rows:,} accepted/live transactions with phone numbers, "
+                    f"and {historical_unique_phones:,} distinct historical phone numbers, plus all 2026 sales. "
+                    "Only earlier accepted/live transactions count as a previous sale. Historical rows remain excluded "
+                    "from the 2026 Leads matching cohort."
                 )
             else:
-                st.caption(
-                    "The historical sales sheet did not return a usable phone field, so repeat-sale detection checks "
-                    "earlier accepted/live 2026 sales only. Historical rows are still kept separate from lead-conversion matching."
+                st.warning(
+                    f"The historical sales source returned {historical_rows_scanned:,} rows but no usable phone numbers "
+                    "from its phone/mobile/contact columns. Manual Paid classification therefore cannot yet identify "
+                    "customers whose only earlier sale was in 2021–2025. Please verify the historical sheet's phone "
+                    "column heading and ensure those phone values are populated. 2026-to-2026 repeat detection still works."
                 )
 
             class_cols = st.columns(6)
@@ -2011,7 +2060,7 @@ if is_ready:
 
             section_header(
                 "Monthly Sales Classification",
-                "Category percentages are calculated against each month's total 2026 sales transactions.",
+                "Category percentages are calculated against each month's 2026 sales transactions; prior-sale checks use both datasets.",
             )
 
             if not df_class_sales_filtered.empty:
