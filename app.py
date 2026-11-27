@@ -1,5 +1,4 @@
 import streamlit as st
-import re
 import streamlit.components.v1 as components
 import pandas as pd
 from html import escape as html_escape
@@ -192,7 +191,7 @@ LOGIN_LOGO_URL = "https://raw.githubusercontent.com/dataanalystsparta-netizen/lo
 
 # Workbook Config
 SHEET_ID = '1dUqj3sp5Jva_nYjMzPyGAM6wwNfFINF6IRj5Z94FScU'
-# Historical 2021–2025 sales now live in this tab of the same Google workbook.
+# Historical sales (2021–2025) are stored in a separate tab in the same workbook.
 HISTORICAL_SALES_WORKSHEET_GID = int(st.secrets.get('HISTORICAL_SALES_WORKSHEET_GID', '1916879171'))
 SCOPES = ['https://www.googleapis.com/auth/spreadsheets', 'https://www.googleapis.com/auth/drive']
 
@@ -265,240 +264,6 @@ def normalize_phone_string(series):
         .str.replace(r'\D', '', regex=True)
     )
 
-
-# ---------------------------------------------------------------------------
-# SOURCE STATUS DETAIL LAYER
-# ---------------------------------------------------------------------------
-# Keep the original worksheet columns untouched. These companion DB fields
-# normalize whitespace only, preserving each source label, spelling and case.
-# The existing KPI classifications remain separate and continue to drive
-# the dashboard's aggregate Live / Cancelled / Pending calculations.
-
-def clean_source_status(value):
-    """Trim Unicode whitespace while preserving the source status wording."""
-    if pd.isna(value):
-        return ""
-    value = str(value)
-    value = (
-        value.replace("\u00a0", " ")
-        .replace("\u2007", " ")
-        .replace("\u202f", " ")
-    )
-    value = re.sub(r"\s+", " ", value).strip()
-    if value.lower() in {"nan", "none", "null", "nat"}:
-        return ""
-    return value
-
-
-def add_status_detail_db_fields(frame):
-    """Add precise stage values to the in-memory DB without overwriting source data."""
-    result = frame.copy()
-    source_map = {
-        "DB_Quality_Status": ["Quality status", "Quality Status"],
-        "DB_Welcome_Status": ["WlcmStatus", "Welcome Status"],
-        "DB_Welcome_Quality_Status": ["Wlcm Quality status", "Wlcm Quality Status"],
-        "DB_Payment_Status": ["Payment Status"],
-        "DB_Cancellation_Reason": ["Reason of cancellation", "Reason of Cancellation"],
-        "DB_Quality_Remark": ["Quality remark", "Quality Remarks"],
-        "DB_Welcome_Quality_Remarks": ["Wlcm quality Remarks", "Wlcm Quality Remarks"],
-    }
-    for db_column, candidates in source_map.items():
-        source_column = next((col for col in candidates if col in result.columns), None)
-        if source_column:
-            result[db_column] = result[source_column].map(clean_source_status)
-        else:
-            result[db_column] = ""
-    return result
-
-
-def _status_counts_for_bucket(frame, column, denominator, include_blank=True, limit=35):
-    """Summarise exact source values within one already-classified main bucket."""
-    if frame is None or frame.empty or column not in frame.columns:
-        return pd.DataFrame(columns=["Exact source value", "Records", "% of bucket"]), 0
-
-    values = frame[column].map(clean_source_status)
-    if include_blank:
-        values = values.replace("", "(blank)")
-    else:
-        values = values[values.ne("")]
-
-    counts = values.value_counts(dropna=False)
-    total_categories = len(counts)
-    displayed = counts.head(limit)
-    rows = [{
-        "Exact source value": str(value),
-        "Records": int(count),
-        "% of bucket": f"{(int(count) / denominator * 100) if denominator else 0:.1f}%",
-    } for value, count in displayed.items()]
-    return pd.DataFrame(rows, columns=["Exact source value", "Records", "% of bucket"]), max(0, total_categories - len(displayed))
-
-
-def render_status_bucket_detail(subset, source_column, label, denominator, include_blank=True, limit=35):
-    """Render a compact detail table containing the original source values."""
-    if source_column not in subset.columns:
-        st.caption(f"{label}: source field is not present in this dataset.")
-        return
-    detail, hidden_count = _status_counts_for_bucket(
-        subset, source_column, denominator, include_blank=include_blank, limit=limit
-    )
-    if detail.empty:
-        st.caption(f"No {label.lower()} values are available in this bucket.")
-        return
-    st.caption(label)
-    st.dataframe(
-        detail,
-        column_config={
-            "Exact source value": st.column_config.TextColumn("Exact source value", width="large"),
-            "Records": st.column_config.NumberColumn("Records", format="%d", width="small"),
-            "% of bucket": st.column_config.TextColumn("% of bucket", width="small"),
-        },
-        hide_index=True,
-        use_container_width=True,
-        height=min(330, max(110, 34 * (len(detail) + 1))),
-    )
-    if hidden_count:
-        st.caption(f"Showing the {len(detail)} most frequent values; {hidden_count} less-frequent values are omitted from this compact view.")
-
-
-def build_stage_bucket_summary(frame):
-    """Build main reporting buckets using the same status rules as the 2026 sheet."""
-    if frame is None or frame.empty:
-        return pd.DataFrame(columns=["Stage", "Main bucket", "Records", "% of stage"])
-
-    quality = frame.get("Cleaned_Quality_Status", pd.Series("Pending", index=frame.index)).fillna("Pending")
-    welcome = frame.get("Cleaned_Welcome_Status", pd.Series("(blank)", index=frame.index)).fillna("(blank)")
-    payment = frame.get("Cleaned_Payment_Status", pd.Series("Pending", index=frame.index)).fillna("Pending")
-
-    stage_specs = [
-        ("Quality", quality, ["Approved", "Rejected", "Pending"]),
-        ("Welcome", welcome, ["Done", "Cancelled", "Hold", "(blank)", "Other"]),
-        ("Payment", payment, ["Live", "Cancelled", "Pending"]),
-    ]
-    denominator = len(frame)
-    rows = []
-    for stage, series, preferred_order in stage_specs:
-        normalized = series.astype(str).str.strip()
-        counts = normalized.value_counts(dropna=False).to_dict()
-        ordered = [bucket for bucket in preferred_order if counts.get(bucket, 0) > 0]
-        ordered += sorted(
-            [str(bucket) for bucket, count in counts.items() if count > 0 and str(bucket) not in preferred_order],
-            key=str.casefold,
-        )
-        for bucket in ordered:
-            count = int(counts.get(bucket, 0))
-            rows.append({
-                "Stage": stage,
-                "Main bucket": bucket,
-                "Records": count,
-                "% of stage": f"{(count / denominator * 100) if denominator else 0:.1f}%",
-            })
-    return pd.DataFrame(rows, columns=["Stage", "Main bucket", "Records", "% of stage"])
-
-
-def render_exact_stage_status_db(frame, context_label):
-    """Show the existing main buckets first, with original values nested underneath each bucket."""
-    section_header(
-        "Stage Status Breakdown",
-        f"{context_label}: the main buckets use the existing 2026 classification rules; expand a bucket to see its exact source values.",
-    )
-    if frame is None or frame.empty:
-        st.info("No stage-status records are available for the selected filters.")
-        return
-
-    # Defensive fallbacks for frames created before the common normalizer.
-    view = frame.copy()
-    if "Cleaned_Quality_Status" not in view.columns:
-        quality = view.get("DB_Quality_Status", pd.Series("", index=view.index)).map(clean_source_status).str.lower()
-        view["Cleaned_Quality_Status"] = np.select(
-            [quality.isin(["approved", "approve"]), quality.isin(["rejected", "reject"])],
-            ["Approved", "Rejected"],
-            default="Pending",
-        )
-    if "Cleaned_Welcome_Status" not in view.columns:
-        welcome = view.get("DB_Welcome_Status", pd.Series("", index=view.index)).map(clean_source_status)
-        welcome_title = welcome.str.title()
-        welcome_bucket = welcome_title.mask(welcome_title.eq(""), "(blank)")
-        view["Cleaned_Welcome_Status"] = welcome_bucket.where(
-            welcome_bucket.isin(["Done", "Cancelled", "Hold", "(blank)" ]), "Other"
-        )
-
-    summary = build_stage_bucket_summary(view)
-    st.dataframe(
-        summary,
-        column_config={
-            "Stage": st.column_config.TextColumn("Stage", width="small"),
-            "Main bucket": st.column_config.TextColumn("Main bucket", width="medium"),
-            "Records": st.column_config.NumberColumn("Records", format="%d", width="small"),
-            "% of stage": st.column_config.TextColumn("% of stage", width="small"),
-        },
-        hide_index=True,
-        use_container_width=True,
-        height=min(360, max(160, 34 * (len(summary) + 1))),
-    )
-    st.caption("Exact source wording and spelling are retained in the expanded details. Whitespace-only differences are grouped together.")
-
-    quality_tab, welcome_tab, payment_tab = st.tabs(["🛡️ Quality", "👋 Welcome", "💳 Payment"])
-
-    # Quality: exact same 2026 mapping used by the Leads Quality tab:
-    # Approved / Approve -> Approved; Rejected / Reject -> Rejected; everything else -> Pending.
-    with quality_tab:
-        for bucket in ["Approved", "Rejected", "Pending"]:
-            subset = view[view["Cleaned_Quality_Status"].astype(str).eq(bucket)]
-            if subset.empty:
-                continue
-            with st.expander(f"{bucket} · {len(subset):,} records", expanded=False):
-                render_status_bucket_detail(
-                    subset, "DB_Quality_Status", "Exact Quality status values",
-                    len(subset), include_blank=True,
-                )
-
-    # Welcome: retain the 2026 source values as the main buckets (Done / Cancelled / Hold).
-    with welcome_tab:
-        welcome_values = view["Cleaned_Welcome_Status"].fillna("(blank)").astype(str)
-        welcome_order = ["Done", "Cancelled", "Hold", "(blank)", "Other"]
-        welcome_order += sorted(
-            [value for value in welcome_values.unique() if value not in welcome_order],
-            key=str.casefold,
-        )
-        for bucket in welcome_order:
-            subset = view[welcome_values.eq(bucket)]
-            if subset.empty:
-                continue
-            with st.expander(f"{bucket} · {len(subset):,} records", expanded=False):
-                render_status_bucket_detail(
-                    subset, "DB_Welcome_Status", "Exact WlcmStatus values",
-                    len(subset), include_blank=True,
-                )
-                render_status_bucket_detail(
-                    subset, "DB_Welcome_Quality_Status", "Exact Wlcm Quality status values",
-                    len(subset), include_blank=True,
-                )
-
-    # Payment: apply the original 2026 payment classifier unchanged:
-    # Accepted -> Live; blank -> Pending; all other nonblank values -> Cancelled.
-    # The 2026 Welcome Cancelled override moves only Pending payment rows to Cancelled.
-    with payment_tab:
-        for bucket in ["Live", "Cancelled", "Pending"]:
-            subset = view[view["Cleaned_Payment_Status"].astype(str).eq(bucket)]
-            if subset.empty:
-                continue
-            with st.expander(f"{bucket} · {len(subset):,} records", expanded=False):
-                render_status_bucket_detail(
-                    subset, "DB_Payment_Status", "Exact Payment Status values",
-                    len(subset), include_blank=True,
-                )
-                if bucket == "Cancelled":
-                    payment_raw = subset.get("Raw_Payment_Status", pd.Series("", index=subset.index)).fillna("").astype(str).str.strip()
-                    welcome_raw = subset.get("DB_Welcome_Status", pd.Series("", index=subset.index)).map(clean_source_status).str.title()
-                    welcome_override = payment_raw.isin(["nan", "None", "", "NaN"]) & welcome_raw.eq("Cancelled")
-                    if welcome_override.any():
-                        st.caption(
-                            f"Includes {int(welcome_override.sum()):,} records moved from Pending to Cancelled by the existing Welcome Cancelled override."
-                        )
-                    render_status_bucket_detail(
-                        subset, "DB_Cancellation_Reason", "Exact Reason of cancellation values",
-                        len(subset), include_blank=False, limit=35,
-                    )
 
 def _monthly_raw_number(value):
     """Read the leading numeric value from display strings such as £1,250.00 (8.5%)."""
@@ -1038,113 +803,8 @@ def apply_tab_date_filter(frame, date_col, key_prefix, month_col="Month_Display"
     return df.loc[mask].drop(columns=["__filter_date"])
 
 
-def parse_sales_date_series(values):
-    """Parse dashboard dates, including text dates and Excel serial date values."""
-    parsed = pd.to_datetime(values, errors="coerce", dayfirst=True)
-    numeric = pd.to_numeric(values, errors="coerce")
-    serial_mask = parsed.isna() & numeric.notna() & numeric.between(1, 100000)
-    if serial_mask.any():
-        parsed.loc[serial_mask] = pd.to_datetime(
-            numeric.loc[serial_mask], unit="D", origin="1899-12-30", errors="coerce"
-        )
-    return parsed
-
-
-def normalize_sales_source_frame(source_frame, source_label, min_date=None, max_date=None):
-    """Normalize historical and current sales through the same 2026 business rules."""
-    df = source_frame.copy()
-    df.columns = [str(column).replace("\ufeff", "").strip() for column in df.columns]
-
-    # Ensure the columns used by the dashboard exist even when a source period
-    # does not contain the newer 2026-only fields.
-    for column in [
-        "Date", "Month", "Agent", "Amount", "Quality status", "WlcmStatus",
-        "Payment Status", "Reason of cancellation", "Wlcm Quality status",
-        "Wlcm quality Remarks", "Quality remark",
-    ]:
-        if column not in df.columns:
-            df[column] = ""
-
-    df = add_status_detail_db_fields(df)
-
-    # QUALITY: mirror the existing 2026 Leads Quality classifier exactly.
-    quality_raw = df["Quality status"].fillna("").astype(str).str.strip().str.lower()
-    df["Cleaned_Quality_Status"] = np.select(
-        [quality_raw.isin(["approved", "approve"]), quality_raw.isin(["rejected", "reject"])],
-        ["Approved", "Rejected"],
-        default="Pending",
-    )
-
-    # WELCOME: retain the source status as the reporting bucket. The payment
-    # classifier below uses the same Cancelled-only override as the 2026 sheet.
-    welcome_raw = df["WlcmStatus"].fillna("").astype(str).str.strip()
-    welcome_title = welcome_raw.str.title()
-    welcome_bucket = welcome_title.mask(welcome_title.eq(""), "(blank)")
-    df["Cleaned_Welcome_Status"] = welcome_bucket.where(
-        welcome_bucket.isin(["Done", "Cancelled", "Hold", "(blank)" ]), "Other"
-    )
-
-    # PAYMENT: this is the established 2026 rule, applied identically to history:
-    # Accepted -> Live; blank -> Pending; every other populated value -> Cancelled.
-    # Welcome Cancelled then overrides only the Pending state to Cancelled.
-    df["Raw_Payment_Status"] = df["Payment Status"].fillna("").astype(str).str.strip()
-    df["Cleaned_Payment_Status"] = "Cancelled"
-    blank_mask = df["Raw_Payment_Status"].isin(["nan", "None", "", "NaN"])
-    accepted_mask = df["Raw_Payment_Status"].str.lower().eq("accepted")
-    df.loc[blank_mask, "Cleaned_Payment_Status"] = "Pending"
-    df.loc[accepted_mask, "Cleaned_Payment_Status"] = "Live"
-
-    df["Cancel_Reason"] = "None"
-    df["Disallowed_Subcategory"] = "None"
-    payment_cancelled = df["Cleaned_Payment_Status"].eq("Cancelled")
-    df.loc[payment_cancelled, "Cancel_Reason"] = "Payment Cancelled"
-    df.loc[payment_cancelled, "Disallowed_Subcategory"] = df.loc[payment_cancelled, "Raw_Payment_Status"]
-
-    welcome_cancel_mask = (
-        df["Cleaned_Payment_Status"].eq("Pending")
-        & df["WlcmStatus"].fillna("").astype(str).str.strip().str.title().eq("Cancelled")
-    )
-    df.loc[welcome_cancel_mask, "Cancel_Reason"] = "WC Cancelled"
-    df.loc[welcome_cancel_mask, "Cleaned_Payment_Status"] = "Cancelled"
-
-    # Parse the sale date once and derive the month from it. This avoids the
-    # inconsistent legacy Month text formats (e.g. 'Nov -2021', 'Sept-2023').
-    df["Parsed_Date"] = parse_sales_date_series(df["Date"])
-    df = df.dropna(subset=["Parsed_Date"]).copy()
-    if min_date is not None:
-        df = df.loc[df["Parsed_Date"] >= pd.Timestamp(min_date)].copy()
-    if max_date is not None:
-        df = df.loc[df["Parsed_Date"] <= pd.Timestamp(max_date)].copy()
-
-    df["Parsed_Month"] = df["Parsed_Date"].dt.to_period("M").dt.to_timestamp()
-    df["Day_Display"] = df["Parsed_Date"].dt.strftime("%Y-%m-%d")
-    df["Month_Display"] = df["Parsed_Date"].dt.strftime("%b %Y")
-    df["Source_Year"] = df["Parsed_Date"].dt.year.astype(int)
-    df["Data_Source"] = source_label
-
-    amount_text = df["Amount"].fillna("").astype(str).str.replace(r"[^\d.]", "", regex=True)
-    df["Parsed_Amount"] = pd.to_numeric(amount_text, errors="coerce").fillna(0.0)
-    df["Live_Amount"] = np.where(df["Cleaned_Payment_Status"].eq("Live"), df["Parsed_Amount"], 0.0)
-
-    df["Agent"] = df["Agent"].fillna("").astype(str).str.strip().str.title()
-    df["Agent"] = df["Agent"].replace(["Nan", "None", ""], "Unassigned")
-
-    phone_column = next(
-        (column for column in ["PhoneNo.", "PhoneNo", "Phone No."] if column in df.columns),
-        None,
-    )
-    if phone_column:
-        df["Clean_Phone"] = normalize_phone_string(df[phone_column])
-    else:
-        # Historical Google Sheet does not contain a matching historical Leads cohort or lead linkage fields. It is
-        # included in Sales Verification but not matched against 2026 leads.
-        df["Clean_Phone"] = ""
-
-    return df.reset_index(drop=True)
-
-
-def _google_sheet_column_letter(column_number):
-    """Convert a 1-based Google Sheets column number to A1 notation."""
+def _historical_sheet_column_letter(column_number):
+    """Convert a 1-based spreadsheet column number to an A1 column label."""
     result = ""
     number = int(column_number)
     while number:
@@ -1154,41 +814,34 @@ def _google_sheet_column_letter(column_number):
 
 
 def load_historical_sales_worksheet(spreadsheet):
-    """Read the historical tab by gid, fetching only dashboard-safe columns.
-
-    Historical sales live in the same Google spreadsheet as the current 2026
-    sales and leads tabs. Only reporting fields are requested; customer names,
-    addresses, DOB, bank details, card details and other unused personal fields
-    are deliberately not downloaded into the dashboard.
-    """
-    try:
-        history_ws = spreadsheet.get_worksheet_by_id(HISTORICAL_SALES_WORKSHEET_GID)
-    except Exception as exc:
-        raise RuntimeError(
-            "Could not open the historical sales worksheet (gid "
-            f"{HISTORICAL_SALES_WORKSHEET_GID}). Check that the dashboard service "
-            "account has access to the workbook and that the worksheet still exists."
-        ) from exc
-
+    """Read only the historical sales fields required by the existing dashboard."""
+    history_ws = spreadsheet.get_worksheet_by_id(HISTORICAL_SALES_WORKSHEET_GID)
     if history_ws is None:
         raise RuntimeError(
-            f"Historical sales worksheet gid {HISTORICAL_SALES_WORKSHEET_GID} was not found."
+            f"Historical sales worksheet gid {HISTORICAL_SALES_WORKSHEET_GID} was not found. "
+            "Check that the service account has access to the workbook."
         )
 
     headers = history_ws.row_values(1)
     if not headers:
         raise RuntimeError("The historical sales worksheet has no header row.")
 
-    # Match headers case-insensitively after trimming BOM and surrounding spaces.
-    header_lookup = {}
-    for position, header in enumerate(headers, start=1):
-        normalized_header = clean_source_status(header).casefold()
-        if normalized_header and normalized_header not in header_lookup:
-            header_lookup[normalized_header] = position
+    def normalize_header(value):
+        return " ".join(
+            str(value).replace(chr(0xFEFF), "").replace(chr(0x00A0), " ").split()
+        ).casefold()
 
-    # Only fields required for sales verification, stage classification and
-    # the exact-status detail panels are read from the historical worksheet.
-    safe_columns = [
+    header_positions = {}
+    for position, header in enumerate(headers, start=1):
+        key = normalize_header(header)
+        if key and key not in header_positions:
+            header_positions[key] = position
+
+    # These are the non-sensitive fields needed for the same sales processing
+    # and stage breakdowns already present in the dashboard. Phone, customer,
+    # address, DOB, bank and card fields are intentionally not downloaded:
+    # there is no matching historical Leads cohort for conversion attribution.
+    requested_columns = [
         "Month",
         "Date",
         "Agent",
@@ -1201,17 +854,17 @@ def load_historical_sales_worksheet(spreadsheet):
         "Payment Status",
         "Amount",
     ]
-    required_columns = {"Date", "Agent", "Payment Status", "Amount"}
+    required_columns = {"Month", "Date", "Agent", "Payment Status", "Amount"}
 
-    selected = []
+    selected_columns = []
     missing_required = []
-    for column in safe_columns:
-        index = header_lookup.get(column.casefold())
-        if index is None:
+    for column in requested_columns:
+        position = header_positions.get(normalize_header(column))
+        if position is None:
             if column in required_columns:
                 missing_required.append(column)
         else:
-            selected.append((column, index))
+            selected_columns.append((column, position))
 
     if missing_required:
         raise RuntimeError(
@@ -1219,52 +872,121 @@ def load_historical_sales_worksheet(spreadsheet):
             + ", ".join(missing_required)
         )
 
-    # A single Sheets API batchGet request fetches the selected columns only.
-    # This avoids downloading unnecessary customer/banking/card information.
     escaped_title = str(history_ws.title).replace("'", "''")
     ranges = [
-        f"'{escaped_title}'!{_google_sheet_column_letter(index)}2:{_google_sheet_column_letter(index)}"
-        for _, index in selected
+        f"'{escaped_title}'!{_historical_sheet_column_letter(position)}2:"
+        f"{_historical_sheet_column_letter(position)}"
+        for _, position in selected_columns
     ]
     response = spreadsheet.values_batch_get(
         ranges,
         params={"majorDimension": "COLUMNS", "valueRenderOption": "FORMATTED_VALUE"},
     )
     value_ranges = response.get("valueRanges", [])
-    if len(value_ranges) != len(selected):
+    if len(value_ranges) != len(selected_columns):
         raise RuntimeError(
-            "The historical worksheet returned an incomplete response when reading "
-            "the required sales columns. Please refresh the Google Sheet connection."
+            "The historical sales worksheet returned an incomplete response while "
+            "reading its reporting columns. Please refresh the Google Sheets connection."
         )
 
-    column_values = {}
-    max_length = 0
-    for (column_name, _), value_range in zip(selected, value_ranges):
+    column_data = {}
+    max_rows = 0
+    for (column_name, _), value_range in zip(selected_columns, value_ranges):
         values = value_range.get("values") or []
-        # With majorDimension=COLUMNS, each requested single-column range is
-        # returned as one list containing that column's row values.
         values = values[0] if values else []
-        column_values[column_name] = list(values)
-        max_length = max(max_length, len(values))
+        column_data[column_name] = list(values)
+        max_rows = max(max_rows, len(values))
 
-    if max_length == 0:
-        return pd.DataFrame(columns=safe_columns)
+    if max_rows == 0:
+        return pd.DataFrame(columns=requested_columns)
 
-    for column_name in column_values:
-        column_values[column_name].extend([""] * (max_length - len(column_values[column_name])))
+    for column_name in column_data:
+        column_data[column_name].extend([""] * (max_rows - len(column_data[column_name])))
+    for column_name in requested_columns:
+        if column_name not in column_data:
+            column_data[column_name] = [""] * max_rows
 
-    historical_raw = pd.DataFrame(column_values, columns=[name for name, _ in selected])
-    historical_raw.columns = [str(column).replace("\ufeff", "").strip() for column in historical_raw.columns]
+    return pd.DataFrame(column_data, columns=requested_columns)
 
-    # 2021–2025 belongs to this source. Any 2026+ row accidentally present in
-    # this historical tab is ignored; the current 2026 sales tab remains authoritative.
-    historical_sales = normalize_sales_source_frame(
-        historical_raw,
-        "Historical Google Sheet (2021–2025)",
-        min_date=pd.Timestamp("2021-01-01"),
-        max_date=pd.Timestamp("2025-12-31"),
+
+def normalize_historical_sales_frame(source_frame):
+    """Apply the existing 2026 Sales Verification cleaning rules to 2021–2025."""
+    df_history = source_frame.copy()
+    df_history.columns = df_history.columns.str.strip()
+
+    if 'Amount' in df_history.columns:
+        df_history['Parsed_Amount'] = pd.to_numeric(
+            df_history['Amount'].astype(str).str.replace(r'[^\d.]', '', regex=True),
+            errors='coerce'
+        ).fillna(0.0)
+    else:
+        df_history['Parsed_Amount'] = 0.0
+
+    df_history['Cancel_Reason'] = 'None'
+    df_history['Disallowed_Subcategory'] = 'None'
+
+    if 'Payment Status' in df_history.columns:
+        df_history['Raw_Payment_Status'] = df_history['Payment Status'].astype(str).str.strip()
+        df_history['Cleaned_Payment_Status'] = 'Cancelled'
+
+        blank_mask = df_history['Raw_Payment_Status'].isin(['nan', 'None', '', 'NaN'])
+        accepted_mask = df_history['Raw_Payment_Status'].str.lower() == 'accepted'
+
+        df_history.loc[blank_mask, 'Cleaned_Payment_Status'] = 'Pending'
+        df_history.loc[accepted_mask, 'Cleaned_Payment_Status'] = 'Live'
+
+        is_cancelled_mask = df_history['Cleaned_Payment_Status'] == 'Cancelled'
+        df_history.loc[is_cancelled_mask, 'Cancel_Reason'] = 'Payment Cancelled'
+        df_history.loc[is_cancelled_mask, 'Disallowed_Subcategory'] = df_history.loc[is_cancelled_mask, 'Raw_Payment_Status']
+    else:
+        df_history['Raw_Payment_Status'] = 'Pending'
+        df_history['Cleaned_Payment_Status'] = 'Pending'
+
+    if 'WlcmStatus' in df_history.columns:
+        wc_cancel_mask = (
+            (df_history['Cleaned_Payment_Status'] == 'Pending')
+            & (df_history['WlcmStatus'].astype(str).str.strip().str.title() == 'Cancelled')
+        )
+        df_history.loc[wc_cancel_mask, 'Cancel_Reason'] = 'WC Cancelled'
+        df_history.loc[wc_cancel_mask, 'Cleaned_Payment_Status'] = 'Cancelled'
+
+    df_history['Live_Amount'] = 0.0
+    df_history.loc[df_history['Cleaned_Payment_Status'] == 'Live', 'Live_Amount'] = df_history['Parsed_Amount']
+
+    # Historical Date values are supplied as UK dd/mm/yyyy text. Parse them
+    # day-first so January–December reporting remains in the correct month.
+    df_history['Parsed_Date'] = pd.to_datetime(
+        df_history['Date'], errors='coerce', dayfirst=True
     )
-    return historical_sales
+    df_history = df_history.dropna(subset=['Parsed_Date']).copy()
+
+    # Keep only 2021–2025 here. The existing sales worksheet remains the sole
+    # source for 2026 records, preventing any overlap between the two sources.
+    df_history = df_history[
+        (df_history['Parsed_Date'] >= pd.Timestamp('2021-01-01'))
+        & (df_history['Parsed_Date'] < pd.Timestamp('2026-01-01'))
+    ].copy()
+
+    df_history['Parsed_Month'] = pd.to_datetime(df_history['Month'], errors='coerce')
+    missing_h_months = df_history['Parsed_Month'].isna()
+    if missing_h_months.any():
+        df_history.loc[missing_h_months, 'Parsed_Month'] = pd.to_datetime(
+            df_history.loc[missing_h_months, 'Month'], dayfirst=True, errors='coerce'
+        )
+
+    df_history['Day_Display'] = df_history['Parsed_Date'].dt.strftime('%Y-%m-%d')
+    df_history['Month_Display'] = df_history['Parsed_Month'].dt.strftime('%b %Y')
+    df_history['Agent'] = (
+        df_history['Agent'].astype(str).str.strip().str.title()
+        .replace(['Nan', 'None', ''], 'Unassigned')
+    )
+
+    # There is no 2021–2025 Leads cohort in this workbook. Keep historical
+    # transactions in Sales Verification, but do not match them to 2026 leads.
+    df_history['Clean_Phone'] = ""
+
+    return df_history.reset_index(drop=True)
+
 
 @st.cache_data(ttl=60)
 def fetch_dashboard_data():
@@ -1312,7 +1034,6 @@ def fetch_dashboard_data():
         df_l['Clean_Phone'] = ""
 
     if 'Quality Status' in df_l.columns:
-        df_l['DB_Quality_Status'] = df_l['Quality Status'].map(clean_source_status)
         df_l['Quality Status'] = df_l['Quality Status'].astype(str).str.strip()
         df_l['Cleaned_Quality_Status'] = df_l['Quality Status'].apply(
             lambda v: 'Approved' if v.lower() in ['approved', 'approve'] else ('Rejected' if v.lower() in ['rejected', 'reject'] else 'Pending')
@@ -1320,21 +1041,84 @@ def fetch_dashboard_data():
     else:
         df_l['Cleaned_Quality_Status'] = 'Pending'
         
-    # === B. INGEST CURRENT 2026 SALES WORKSHEET ===
+    # === B. INGEST SALES WORKSHEET ===
     raw_sales = ss.worksheet('sales').get_all_records()
-    df_s_2026_raw = pd.DataFrame(raw_sales)
-    df_s_2026_raw.columns = [str(column).replace("\ufeff", "").strip() for column in df_s_2026_raw.columns]
-    df_s_2026 = normalize_sales_source_frame(
-        df_s_2026_raw,
-        "2026 Google Sheet",
-        min_date=pd.Timestamp("2026-01-01"),
-    )
+    df_s = pd.DataFrame(raw_sales)
+    df_s.columns = df_s.columns.str.strip()
+    
+    if 'Amount' in df_s.columns:
+        df_s['Parsed_Amount'] = pd.to_numeric(
+            df_s['Amount'].astype(str).str.replace(r'[^\d.]', '', regex=True), 
+            errors='coerce'
+        ).fillna(0.0)
+    else:
+        df_s['Parsed_Amount'] = 0.0
 
-    # === C. ADD 2021–2025 HISTORICAL SALES FROM THE SAME GOOGLE WORKBOOK ===
-    # Historical and current sales are normalized through the exact same 2026 classifier.
-    df_s_history = load_historical_sales_worksheet(ss)
+    df_s['Cancel_Reason'] = 'None'
+    df_s['Disallowed_Subcategory'] = 'None'
+
+    if 'Payment Status' in df_s.columns:
+        df_s['Raw_Payment_Status'] = df_s['Payment Status'].astype(str).str.strip()
+        df_s['Cleaned_Payment_Status'] = 'Cancelled'
+        
+        blank_mask = df_s['Raw_Payment_Status'].isin(['nan', 'None', '', 'NaN'])
+        accepted_mask = df_s['Raw_Payment_Status'].str.lower() == 'accepted'
+        
+        df_s.loc[blank_mask, 'Cleaned_Payment_Status'] = 'Pending'
+        df_s.loc[accepted_mask, 'Cleaned_Payment_Status'] = 'Live'
+        
+        is_cancelled_mask = df_s['Cleaned_Payment_Status'] == 'Cancelled'
+        df_s.loc[is_cancelled_mask, 'Cancel_Reason'] = 'Payment Cancelled'
+        df_s.loc[is_cancelled_mask, 'Disallowed_Subcategory'] = df_s.loc[is_cancelled_mask, 'Raw_Payment_Status']
+    else:
+        df_s['Raw_Payment_Status'] = 'Pending'
+        df_s['Cleaned_Payment_Status'] = 'Pending'
+
+    if 'WlcmStatus' in df_s.columns:
+        wc_cancel_mask = (df_s['Cleaned_Payment_Status'] == 'Pending') & (df_s['WlcmStatus'].astype(str).str.strip().str.title() == 'Cancelled')
+        df_s.loc[wc_cancel_mask, 'Cancel_Reason'] = 'WC Cancelled'
+        df_s.loc[wc_cancel_mask, 'Cleaned_Payment_Status'] = 'Cancelled'
+        
+    df_s['Live_Amount'] = 0.0
+    df_s.loc[df_s['Cleaned_Payment_Status'] == 'Live', 'Live_Amount'] = df_s['Parsed_Amount']
+        
+    df_s['Parsed_Date'] = pd.to_datetime(df_s['Date'], errors='coerce')
+    missing_s_dates = df_s['Parsed_Date'].isna()
+    if missing_s_dates.any():
+        df_s.loc[missing_s_dates, 'Parsed_Date'] = pd.to_datetime(df_s.loc[missing_s_dates, 'Date'], dayfirst=True, errors='coerce')
+        
+    df_s['Parsed_Month'] = pd.to_datetime(df_s['Month'], errors='coerce')
+    missing_s_months = df_s['Parsed_Month'].isna()
+    if missing_s_months.any():
+        df_s.loc[missing_s_months, 'Parsed_Month'] = pd.to_datetime(df_s.loc[missing_s_months, 'Month'], dayfirst=True, errors='coerce')
+        
+    df_s = df_s.dropna(subset=['Parsed_Date']).copy()
+    df_s['Day_Display'] = df_s['Parsed_Date'].dt.strftime('%Y-%m-%d')
+    df_s['Month_Display'] = df_s['Parsed_Month'].dt.strftime('%b %Y')
+    
+    df_s['Agent'] = df_s['Agent'].astype(str).str.strip().str.title().replace(['Nan', 'None', ''], 'Unassigned')
+    
+    if 'PhoneNo.' in df_s.columns:
+        df_s['Clean_Phone'] = normalize_phone_string(df_s['PhoneNo.'])
+    elif 'PhoneNo' in df_s.columns:
+        df_s['Clean_Phone'] = normalize_phone_string(df_s['PhoneNo'])
+    elif 'Phone No.' in df_s.columns:
+        df_s['Clean_Phone'] = normalize_phone_string(df_s['Phone No.'])
+    else:
+        df_s['Clean_Phone'] = ""
+
+    # === C. ADD HISTORICAL 2021–2025 SALES ===
+    # The 2026 Sales worksheet above is left unchanged. Historical data is
+    # normalized separately with the same Payment / Welcome classification.
+    df_s_2026 = df_s.copy()
+    df_s_history_raw = load_historical_sales_worksheet(ss)
+    df_s_history = normalize_historical_sales_frame(df_s_history_raw)
+
+    # Combine only after both sources have the existing dashboard fields.
+    # Historical Clean_Phone values are intentionally blank because no matching
+    # historical Leads cohort exists; Lead Conversion therefore remains 2026-only.
     df_s = pd.concat([df_s_history, df_s_2026], ignore_index=True, sort=False)
-    df_s = df_s.sort_values(["Parsed_Date", "Data_Source"], ascending=[True, True]).reset_index(drop=True)
+    df_s = df_s.sort_values('Parsed_Date').reset_index(drop=True)
 
     return df_l, df_s
 
@@ -1342,7 +1126,7 @@ try:
     df_leads, df_sales = fetch_dashboard_data()
     is_ready = True
 except Exception as e:
-    st.error(f"Dashboard data load issue: {e}")
+    st.error(f"Sync issue with active sheet data nodes: {e}")
     is_ready = False
 
 if is_ready:
@@ -1662,13 +1446,6 @@ if is_ready:
 
         df_s_filtered = apply_tab_date_filter(df_sales, 'Parsed_Date', 'sales', month_col='Month_Display')
         selected_sales_month = None
-        if not df_s_filtered.empty and "Data_Source" in df_s_filtered.columns:
-            historical_count = int(df_s_filtered["Data_Source"].eq("Historical Google Sheet (2021–2025)").sum())
-            current_count = int(df_s_filtered["Data_Source"].eq("2026 Google Sheet").sum())
-            st.caption(
-                f"Included in this filter: {historical_count:,} historical sales (2021–2025) "
-                f"+ {current_count:,} current sales (2026)."
-            )
 
         if not df_s_filtered.empty:
             raw_s_lb = df_s_filtered.groupby('Agent').agg(
@@ -1846,11 +1623,92 @@ if is_ready:
         else:
             st.info("No sales records are available for the selected date range.")
 
-        # --- EXACT SOURCE STATUS VALUES (TAB 2) ---
-        # Present each value from Quality, Welcome and Payment as its own row.
-        # This replaces generic labels such as "Welcome Call Cancelled" and
-        # "Payment Cancelled" in the detailed status view.
-        render_exact_stage_status_db(df_s_filtered, "Sales Verification")
+        # --- ADJUSTED DYNAMIC QUALITY STATUS BREAKDOWN (TAB 2) ---
+        if 'Quality status' in df_s_filtered.columns and not df_s_filtered.empty:
+            df_s_filtered['Normalized_Quality'] = df_s_filtered['Quality status'].astype(str).str.strip()
+            
+            s_q_approved = df_s_filtered['Normalized_Quality'].str.lower().isin(['approved', 'approve']).sum()
+            s_q_rejected = df_s_filtered['Normalized_Quality'].str.lower().isin(['rejected', 'reject']).sum()
+            
+            non_explicit = ['nan', 'none', '', 'approved', 'approve', 'rejected', 'reject']
+            other_series = df_s_filtered[~df_s_filtered['Normalized_Quality'].str.lower().isin(non_explicit)]
+            other_categories = other_series['Normalized_Quality'].value_counts().to_dict()
+            
+            explicit_sum = s_q_approved + s_q_rejected + sum(other_categories.values())
+            
+            s_q_pending = max(0, s_total - explicit_sum)
+            
+            ordered_q_counts = {}
+            if s_q_approved > 0: ordered_q_counts['Approved'] = s_q_approved
+            if s_q_rejected > 0: ordered_q_counts['Rejected'] = s_q_rejected
+            for cat_k, cat_v in other_categories.items():
+                ordered_q_counts[cat_k] = cat_v
+            if s_q_pending > 0: ordered_q_counts['Quality Pending'] = s_q_pending
+
+            s_q_html = []
+            for q_name, q_cnt in ordered_q_counts.items():
+                q_pct = (q_cnt / s_total * 100) if s_total > 0 else 0
+                s_q_html.append(f'<span class="breakdown-item">✨ <b>{q_name}:</b> {q_cnt:,} ({q_pct:.1f}%)</span>')
+            s_q_string = " ".join(s_q_html) if s_q_html else '<span style="font-size:12px; color:#64748b;">No quality status variables found</span>'
+        else:
+            s_q_pending = s_total
+            s_pct_pending = 100.0 if s_total > 0 else 0
+            s_q_string = f'<span class="breakdown-item">✨ <b>Quality Pending:</b> {s_q_pending:,} ({s_pct_pending:.1f}%)</span>'
+
+        st.markdown(
+            f'<div class="breakdown-strip">'
+            f'  <div class="breakdown-title">🛡️ Quality Status Breakdown</div>'
+            f'  <div class="breakdown-sub-box">{s_q_string}</div>'
+            f'</div>',
+            unsafe_allow_html=True
+        )
+
+        # --- WLCM STATUS BREAKDOWN (TAB 2) ---
+        if 'WlcmStatus' in df_s_filtered.columns and not df_s_filtered.empty:
+            s_w_counts = df_s_filtered['WlcmStatus'].astype(str).str.strip().value_counts().to_dict()
+            s_w_html = []
+            for w_name, w_cnt in s_w_counts.items():
+                if w_name not in ['nan', 'None', '']:
+                    w_pct = (w_cnt / s_total * 100) if s_total > 0 else 0
+                    s_w_html.append(f'<span class="breakdown-item">📞 <b>{w_name}:</b> {w_cnt:,} ({w_pct:.1f}%)</span>')
+            s_w_string = " ".join(s_w_html) if s_w_html else '<span style="font-size:12px; color:#64748b;">No welcome call status metrics found</span>'
+        else:
+            s_w_string = '<span style="font-size:12px; color:#64748b;">WlcmStatus column missing or empty in data context</span>'
+
+        st.markdown(
+            f'<div class="breakdown-strip">'
+            f'  <div class="breakdown-title">👋 Wlcm Status Breakdown</div>'
+            f'  <div class="breakdown-sub-box">{s_w_string}</div>'
+            f'</div>',
+            unsafe_allow_html=True
+        )
+
+        # --- CANCELLATION BREAKDOWN (TAB 2) ---
+        df_s_disallowed_only = df_s_filtered[df_s_filtered['Cancel_Reason'] == 'Payment Cancelled']
+        s_sub_cat_counts = df_s_disallowed_only['Disallowed_Subcategory'].value_counts().to_dict()
+        
+        s_sub_html_items = []
+        for cat_name, count in s_sub_cat_counts.items():
+            if cat_name not in ['None', 'nan', '']:
+                pct = (count / s_pay_cancel * 100) if s_pay_cancel > 0 else 0
+                s_sub_html_items.append(f'<span class="breakdown-item">⚠️ <b>{cat_name}:</b> {count:,} ({pct:.1f}%)</span>')
+        
+        s_sub_cat_string = " ".join(s_sub_html_items) if s_sub_html_items else '<span style="font-size:12px; color:#64748b;">No category text discovered in column metrics</span>'
+
+        st.markdown(
+            f'<div class="breakdown-strip">'
+            f'  <div class="breakdown-title">🔍 Cancellation Reason Breakdown</div>'
+            f'  <div class="breakdown-sub-box" style="margin-bottom: 8px;">'
+            f'      <span style="font-size:13px; color:#334155;">📋 <b>Welcome Call Cancelled:</b> {s_wc_cancel:,} records ({(s_wc_cancel/s_total_cancel*100 if s_total_cancel > 0 else 0):.1f}%)</span>'
+            f'  </div>'
+            f'  <div style="border-top: 1px dashed #cbd5e1; margin: 8px 0;"></div>'
+            f'  <div class="breakdown-title" style="font-size:11px; color:#64748b;">🚫 Payment Status Disallowed Subcategories ({s_pay_cancel:,} Total):</div>'
+            f'  <div class="breakdown-sub-box">'
+            f'      {s_sub_cat_string}'
+            f'  </div>'
+            f'</div>', 
+            unsafe_allow_html=True
+        )
 
         st.markdown("<br>", unsafe_allow_html=True)
 
@@ -1934,12 +1792,7 @@ if is_ready:
         # Calculate Total Leads for this tab from the independently filtered lead cohort.
         conv_tab_total_leads = len(df_conv_leads)
 
-        # Historical Google Sheet contains sales only (no historical Leads cohort).
-        # Keep conversion attribution on the 2026 Google Sheet records so an old
-        # sale cannot be misattributed to a current lead with a reused phone number.
-        df_c_filtered = df_sales[
-            df_sales["Data_Source"].eq("2026 Google Sheet")
-        ].copy()
+        df_c_filtered = df_sales.copy()
         
         valid_lead_phones = set(phone_to_month.keys()) - {"", "nan"}
         df_c_filtered = df_c_filtered[df_c_filtered['Clean_Phone'].isin(valid_lead_phones)].copy()
@@ -2352,11 +2205,92 @@ if is_ready:
 
         st.markdown("<br>", unsafe_allow_html=True)
 
-        # --- EXACT SOURCE STATUS VALUES (TAB 3) ---
-        # Same source values, scoped to sales records belonging to the selected
-        # lead cohort. No broad cancellation label replaces the original status.
-        render_exact_stage_status_db(df_c_filtered, "Lead Conversion cohort")
-        st.caption("Historical 2021–2025 sales are included in Sales Verification. Lead Conversion remains linked to the 2026 Leads worksheet because the historical Google Sheet contains sales records but no corresponding historical Leads cohort.")
+        # --- ADJUSTED DYNAMIC QUALITY STATUS BREAKDOWN (TAB 3) ---
+        if 'Quality status' in df_c_filtered.columns and not df_c_filtered.empty:
+            df_c_filtered['Normalized_Quality'] = df_c_filtered['Quality status'].astype(str).str.strip()
+            
+            c_q_approved = df_c_filtered['Normalized_Quality'].str.lower().isin(['approved', 'approve']).sum()
+            c_q_rejected = df_c_filtered['Normalized_Quality'].str.lower().isin(['rejected', 'reject']).sum()
+            
+            non_explicit_c = ['nan', 'none', '', 'approved', 'approve', 'rejected', 'reject']
+            other_series_c = df_c_filtered[~df_c_filtered['Normalized_Quality'].str.lower().isin(non_explicit_c)]
+            other_categories_c = other_series_c['Normalized_Quality'].value_counts().to_dict()
+            
+            explicit_sum_c = c_q_approved + c_q_rejected + sum(other_categories_c.values())
+            
+            c_q_pending = max(0, c_total_multi - explicit_sum_c)
+            
+            ordered_c_counts = {}
+            if c_q_approved > 0: ordered_c_counts['Approved'] = c_q_approved
+            if c_q_rejected > 0: ordered_c_counts['Rejected'] = c_q_rejected
+            for cat_ck, cat_cv in other_categories_c.items():
+                ordered_c_counts[cat_ck] = cat_cv
+            if c_q_pending > 0: ordered_c_counts['Quality Pending'] = c_q_pending
+
+            c_q_html = []
+            for q_name, q_cnt in ordered_c_counts.items():
+                q_pct = (q_cnt / c_total_multi * 100) if c_total_multi > 0 else 0
+                c_q_html.append(f'<span class="breakdown-item">✨ <b>{q_name}:</b> {q_cnt:,} ({q_pct:.1f}%)</span>')
+            c_q_string = " ".join(c_q_html) if c_q_html else '<span style="font-size:12px; color:#64748b;">No quality status variables found</span>'
+        else:
+            c_q_pending = c_total_multi
+            c_pct_pending = 100.0 if c_total_multi > 0 else 0
+            c_q_string = f'<span class="breakdown-item">✨ <b>Quality Pending:</b> {c_q_pending:,} ({c_pct_pending:.1f}%)</span>'
+
+        st.markdown(
+            f'<div class="breakdown-strip">'
+            f'  <div class="breakdown-title">🛡️ Quality Status Breakdown</div>'
+            f'  <div class="breakdown-sub-box">{c_q_string}</div>'
+            f'</div>',
+            unsafe_allow_html=True
+        )
+
+        # --- WLCM STATUS BREAKDOWN (TAB 3) ---
+        if 'WlcmStatus' in df_c_filtered.columns and not df_c_filtered.empty:
+            c_w_counts = df_c_filtered['WlcmStatus'].astype(str).str.strip().value_counts().to_dict()
+            c_w_html = []
+            for w_name, w_cnt in c_w_counts.items():
+                if w_name not in ['nan', 'None', '']:
+                    w_pct = (w_cnt / c_total_multi * 100) if c_total_multi > 0 else 0
+                    c_w_html.append(f'<span class="breakdown-item">📞 <b>{w_name}:</b> {w_cnt:,} ({w_pct:.1f}%)</span>')
+            c_w_string = " ".join(c_w_html) if c_w_html else '<span style="font-size:12px; color:#64748b;">No welcome call status metrics found</span>'
+        else:
+            c_w_string = '<span style="font-size:12px; color:#64748b;">WlcmStatus column missing or empty in context</span>'
+
+        st.markdown(
+            f'<div class="breakdown-strip">'
+            f'  <div class="breakdown-title">👋 Wlcm Status Breakdown</div>'
+            f'  <div class="breakdown-sub-box">{c_w_string}</div>'
+            f'</div>',
+            unsafe_allow_html=True
+        )
+
+        # --- CANCELLATION BREAKDOWN (TAB 3) ---
+        df_c_disallowed_only = df_c_filtered[df_c_filtered['Cancel_Reason'] == 'Payment Cancelled']
+        c_sub_cat_counts = df_c_disallowed_only['Disallowed_Subcategory'].value_counts().to_dict()
+        
+        c_sub_html_items = []
+        for cat_name, count in c_sub_cat_counts.items():
+            if cat_name not in ['None', 'nan', '']:
+                pct = (count / c_pay_cancel * 100) if c_pay_cancel > 0 else 0
+                c_sub_html_items.append(f'<span class="breakdown-item">⚠️ <b>{cat_name}:</b> {count:,} ({pct:.1f}%)</span>')
+        
+        c_sub_cat_string = " ".join(c_sub_html_items) if c_sub_html_items else '<span style="font-size:12px; color:#64748b;">No category text discovered in column metrics</span>'
+
+        st.markdown(
+            f'<div class="breakdown-strip">'
+            f'  <div class="breakdown-title">🔍 Cancellation Reason Breakdown</div>'
+            f'  <div class="breakdown-sub-box" style="margin-bottom: 8px;">'
+            f'      <span style="font-size:13px; color:#334155;">📋 <b>Welcome Call Cancelled:</b> {c_wc_cancel:,} records ({(c_wc_cancel/c_total_cancel_multi*100 if c_total_cancel_multi > 0 else 0):.1f}%)</span>'
+            f'  </div>'
+            f'  <div style="border-top: 1px dashed #cbd5e1; margin: 8px 0;"></div>'
+            f'  <div class="breakdown-title" style="font-size:11px; color:#64748b;">🚫 Payment Status Cancelled Subcategories ({c_pay_cancel:,} Total):</div>'
+            f'  <div class="breakdown-sub-box">'
+            f'      {c_sub_cat_string}'
+            f'  </div>'
+            f'</div>', 
+            unsafe_allow_html=True
+        )
 
         st.markdown("<br>", unsafe_allow_html=True)
 
