@@ -193,6 +193,9 @@ LOGIN_LOGO_URL = "https://raw.githubusercontent.com/dataanalystsparta-netizen/lo
 SHEET_ID = '1dUqj3sp5Jva_nYjMzPyGAM6wwNfFINF6IRj5Z94FScU'
 # Historical sales (2021–2025) are stored in a separate tab in the same workbook.
 HISTORICAL_SALES_WORKSHEET_GID = int(st.secrets.get('HISTORICAL_SALES_WORKSHEET_GID', '1916879171'))
+# Separate worksheet containing renewal transactions; every valid-agent record
+# from this sheet is classified as Renewal in Sales Classification.
+RENEWAL_SALES_WORKSHEET_GID = int(st.secrets.get('RENEWAL_SALES_WORKSHEET_GID', '948890707'))
 SCOPES = ['https://www.googleapis.com/auth/spreadsheets', 'https://www.googleapis.com/auth/drive']
 
 # --- 3. SECURE AUTHENTICATION & AUDIT TRAIL LOG SYSTEM ---
@@ -945,6 +948,223 @@ def load_historical_sales_worksheet(spreadsheet):
     return pd.DataFrame(column_data, columns=requested_columns + repeat_raw_columns)
 
 
+
+def _renewal_header_key(value):
+    """Normalize a worksheet header for tolerant source-column matching."""
+    import re
+    return re.sub(r'[^a-z0-9]+', '', str(value).casefold())
+
+
+def _renewal_pick_column(frame, aliases):
+    """Return the first matching source column from an ordered alias list."""
+    lookup = {}
+    for column in frame.columns:
+        lookup.setdefault(_renewal_header_key(column), column)
+    for alias in aliases:
+        match = lookup.get(_renewal_header_key(alias))
+        if match is not None:
+            return match
+    return None
+
+
+def _renewal_parse_dates(values):
+    """Parse mixed UK/ISO dates and spreadsheet serial numbers safely."""
+    parsed = pd.to_datetime(values, errors='coerce', dayfirst=True, format='mixed')
+    numeric = pd.to_numeric(values, errors='coerce')
+    serial_mask = numeric.between(20000, 80000)
+    if serial_mask.any():
+        parsed.loc[serial_mask] = pd.to_datetime(
+            numeric.loc[serial_mask], unit='D', origin='1899-12-30', errors='coerce'
+        )
+    return parsed
+
+
+def load_renewal_sales_worksheet(spreadsheet):
+    """Load the dedicated renewal worksheet without changing Sales Verification data."""
+    renewal_ws = spreadsheet.get_worksheet_by_id(RENEWAL_SALES_WORKSHEET_GID)
+    if renewal_ws is None:
+        raise RuntimeError(
+            f"Renewal data worksheet gid {RENEWAL_SALES_WORKSHEET_GID} was not found. "
+            "Check that the worksheet exists and the dashboard service account can access it."
+        )
+
+    raw_records = renewal_ws.get_all_records()
+    raw = pd.DataFrame(raw_records)
+    raw.columns = [str(column).strip() for column in raw.columns]
+    if raw.empty:
+        return pd.DataFrame(columns=[
+            'Date', 'Month', 'Agent', 'Payment Status', 'Amount', 'WlcmStatus',
+            'Parsed_Amount', 'Raw_Payment_Status', 'Cleaned_Payment_Status',
+            'Cancel_Reason', 'Disallowed_Subcategory', 'Live_Amount',
+            'Parsed_Date', 'Parsed_Month', 'Day_Display', 'Month_Display',
+            'Sales_Summary_Month', 'Clean_Phone', 'Repeat_Check_Phone',
+            'Sale Source', 'Is_2026_Sales', 'Is_Renewal_Sheet',
+            'Renewal_Source_Agent_Column', 'Renewal_Source_Date_Column',
+        ])
+
+    date_col = _renewal_pick_column(raw, [
+        'Date', 'Sale Date', 'Sales Date', 'Date Sold', 'Transaction Date',
+        'Date of Sale', 'Renewal Date', 'Created Date', 'Booking Date', 'Payment Date',
+    ])
+    if date_col is None:
+        date_col = next((
+            column for column in raw.columns
+            if 'date' in _renewal_header_key(column)
+            and any(token in _renewal_header_key(column) for token in ('sale', 'transaction', 'booking', 'created'))
+        ), None)
+    month_col = _renewal_pick_column(raw, [
+        'Month', 'Sale Month', 'Sales Month', 'Renewal Month', 'Reporting Month', 'Month Year',
+    ])
+    agent_col = _renewal_pick_column(raw, [
+        'Agent', 'Agent Name', 'Sales Agent', 'Sales Agent Name', 'Renewal Agent',
+        'Advisor', 'Adviser', 'Consultant', 'Sales Person', 'Salesperson',
+        'Sales Executive', 'Sales Consultant', 'Sold By', 'Conducted By',
+        'Created By', 'Created Username', 'Allocated To', 'Handled By', 'Sale Owner', 'Executive',
+        'Employee Name', 'Representative', 'Rep Name', 'Entered By', 'Processed By',
+    ])
+    if agent_col is None:
+        agent_col = next((
+            column for column in raw.columns
+            if any(token in _renewal_header_key(column) for token in (
+                'agent', 'advisor', 'adviser', 'consultant', 'salesperson', 'salesexecutive',
+            ))
+        ), None)
+    payment_col = _renewal_pick_column(raw, [
+        'Payment Status', 'PaymentStatus', 'Paid Status', 'Transaction Status',
+        'Sales Payment Status',
+    ])
+    if payment_col is None:
+        payment_col = next((
+            column for column in raw.columns
+            if 'payment' in _renewal_header_key(column) and 'status' in _renewal_header_key(column)
+        ), None)
+    amount_col = _renewal_pick_column(raw, [
+        'Amount', 'Sale Amount', 'Sales Amount', 'Paid Amount', 'Total Amount',
+        'Invoice Amount', 'Amount Paid', 'Price', 'Value',
+    ])
+    if amount_col is None:
+        amount_col = next((
+            column for column in raw.columns if 'amount' in _renewal_header_key(column)
+        ), None)
+    welcome_col = _renewal_pick_column(raw, [
+        'WlcmStatus', 'Welcome Status', 'Welcome Call Status', 'Wlcm Status',
+    ])
+    phone_aliases = [
+        'PhoneNo.', 'PhoneNo', 'Phone No.', 'Phone No', 'Phone Number',
+        'Mobile No.', 'Mobile No', 'Mobile Number', 'Mobile', 'Phone',
+        'Contact Number', 'Contact No.', 'Contact No', 'Telephone', 'Tel No',
+        'Customer Phone', 'Customer Mobile', 'Phone1', 'Mobile1',
+    ]
+    phone_cols = []
+    for alias in phone_aliases:
+        col = _renewal_pick_column(raw, [alias])
+        if col is not None and col not in phone_cols:
+            phone_cols.append(col)
+    # Detect uncommon but explicit phone/mobile/contact-number header variants.
+    import re
+    for column in raw.columns:
+        key = _renewal_header_key(column)
+        if (
+            re.search(r'(phone|mobile|telephone)', key)
+            or re.search(r'contact(number|no)', key)
+        ) and column not in phone_cols:
+            phone_cols.append(column)
+
+    result = pd.DataFrame(index=raw.index)
+    result['Date'] = raw[date_col] if date_col else (raw[month_col] if month_col else '')
+    result['Month'] = raw[month_col] if month_col else ''
+    result['Agent'] = raw[agent_col] if agent_col else ''
+    result['Payment Status'] = raw[payment_col] if payment_col else ''
+    result['Amount'] = raw[amount_col] if amount_col else 0
+    result['WlcmStatus'] = raw[welcome_col] if welcome_col else ''
+
+    parsed_date = _renewal_parse_dates(result['Date'])
+    if month_col:
+        raw_month = raw[month_col]
+        parsed_month = _renewal_parse_dates(raw_month)
+        # Accommodate reporting labels such as 'Nov -2021' that are common in
+        # the historical workbook but may not parse as regular date strings.
+        month_text = (
+            raw_month.astype(str)
+            .str.replace(chr(0x00A0), ' ', regex=False)
+            .str.strip()
+            .str.replace(r'\s*[-–—/]\s*', '-', regex=True)
+        )
+        month_parts = month_text.str.extract(r'^([A-Za-z]+)-?(\d{4})$')
+        month_numbers = month_parts[0].str[:3].str.lower().map({
+            'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
+            'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12,
+        })
+        label_month = pd.to_datetime({
+            'year': pd.to_numeric(month_parts[1], errors='coerce'),
+            'month': month_numbers,
+            'day': 1,
+        }, errors='coerce')
+        parsed_month = parsed_month.fillna(label_month)
+    else:
+        parsed_month = pd.Series(pd.NaT, index=raw.index, dtype='datetime64[ns]')
+
+    parsed_date = parsed_date.fillna(parsed_month)
+    parsed_month = parsed_month.fillna(
+        parsed_date.dt.to_period('M').dt.to_timestamp()
+    )
+    result['Parsed_Date'] = parsed_date
+    result['Parsed_Month'] = parsed_month.dt.to_period('M').dt.to_timestamp()
+    result['Day_Display'] = result['Parsed_Date'].dt.strftime('%Y-%m-%d')
+    result['Month_Display'] = result['Parsed_Month'].dt.strftime('%b %Y')
+    result['Sales_Summary_Month'] = result['Parsed_Month']
+
+    agent_text = result['Agent'].fillna('').astype(str).str.strip()
+    result['Agent'] = agent_text.str.title().replace({
+        '': 'Unassigned', 'Nan': 'Unassigned', 'None': 'Unassigned',
+        'Na': 'Unassigned', 'N/A': 'Unassigned', 'Null': 'Unassigned',
+    })
+
+    raw_payment = result['Payment Status'].fillna('').astype(str).str.strip()
+    result['Raw_Payment_Status'] = raw_payment
+    result['Cleaned_Payment_Status'] = 'Cancelled'
+    blank_payment = raw_payment.str.casefold().isin(['', 'nan', 'none', 'null', 'n/a'])
+    live_payment = raw_payment.str.casefold().isin([
+        'accepted', 'paid', 'live', 'success', 'successful', 'completed', 'complete',
+    ])
+    result.loc[blank_payment, 'Cleaned_Payment_Status'] = 'Pending'
+    result.loc[live_payment, 'Cleaned_Payment_Status'] = 'Live'
+
+    result['Cancel_Reason'] = 'None'
+    result['Disallowed_Subcategory'] = 'None'
+    cancelled_mask = result['Cleaned_Payment_Status'].eq('Cancelled')
+    result.loc[cancelled_mask, 'Cancel_Reason'] = 'Payment Cancelled'
+    result.loc[cancelled_mask, 'Disallowed_Subcategory'] = raw_payment.loc[cancelled_mask]
+    welcome_cancel_mask = (
+        result['Cleaned_Payment_Status'].eq('Pending')
+        & result['WlcmStatus'].fillna('').astype(str).str.strip().str.casefold().eq('cancelled')
+    )
+    result.loc[welcome_cancel_mask, 'Cleaned_Payment_Status'] = 'Cancelled'
+    result.loc[welcome_cancel_mask, 'Cancel_Reason'] = 'WC Cancelled'
+
+    result['Parsed_Amount'] = pd.to_numeric(
+        result['Amount'].astype(str).str.replace(r'[^\d.]', '', regex=True),
+        errors='coerce'
+    ).fillna(0.0)
+    result['Live_Amount'] = 0.0
+    live_mask = result['Cleaned_Payment_Status'].eq('Live')
+    result.loc[live_mask, 'Live_Amount'] = result.loc[live_mask, 'Parsed_Amount']
+
+    phone_values = pd.Series('', index=raw.index, dtype='object')
+    for phone_col in phone_cols:
+        candidate = normalize_phone_string(raw[phone_col])
+        candidate = candidate.replace({'nan': '', 'None': '', 'NaN': ''})
+        use_candidate = phone_values.eq('') & candidate.ne('')
+        phone_values.loc[use_candidate] = candidate.loc[use_candidate]
+    result['Clean_Phone'] = ''  # Never allow renewal-sheet rows into 2026 lead matching.
+    result['Repeat_Check_Phone'] = phone_values
+    result['Sale Source'] = 'Renewal Data Sheet'
+    result['Is_2026_Sales'] = False
+    result['Is_Renewal_Sheet'] = True
+    result['Renewal_Source_Agent_Column'] = agent_col or 'NOT DETECTED'
+    result['Renewal_Source_Date_Column'] = date_col or month_col or 'NOT DETECTED'
+    return result.reset_index(drop=True)
+
 def normalize_historical_sales_frame(source_frame):
     """Apply the existing 2026 Sales Verification cleaning rules to 2021–2025."""
     df_history = source_frame.copy()
@@ -1212,10 +1432,17 @@ def fetch_dashboard_data():
     )
     df_s_2026['Repeat_Check_Phone'] = df_s_2026['Clean_Phone'].fillna("").astype(str)
     df_s_2026['Is_2026_Sales'] = True
+    df_s_2026['Is_Renewal_Sheet'] = False
 
     df_s_history_raw = load_historical_sales_worksheet(ss)
     df_s_history = normalize_historical_sales_frame(df_s_history_raw)
     df_s_history['Is_2026_Sales'] = False
+    df_s_history['Is_Renewal_Sheet'] = False
+
+    # Read the separate Renewal worksheet identified by gid 948890707. Its rows
+    # are kept out of the existing Sales Verification / lead-matching dataset;
+    # they are added only to the Sales Classification workspace below.
+    df_s_renewal = load_renewal_sales_worksheet(ss)
 
     # Build one chronological customer-sales history from BOTH datasets:
     # 2021–2025 historical rows plus every 2026 Sales-sheet row. Count only
@@ -1264,10 +1491,10 @@ def fetch_dashboard_data():
     df_s = pd.concat([df_s_history, df_s_2026], ignore_index=True, sort=False)
     df_s = df_s.sort_values('Parsed_Date').reset_index(drop=True)
 
-    return df_l, df_s
+    return df_l, df_s, df_s_renewal
 
 try:
-    df_leads, df_sales = fetch_dashboard_data()
+    df_leads, df_sales, df_renewal_sales = fetch_dashboard_data()
     is_ready = True
 except Exception as e:
     st.error(f"Sync issue with active sheet data nodes: {e}")
@@ -1933,7 +2160,7 @@ if is_ready:
         # ==============================================================================
         section_header(
             "Sales Classification",
-            "Every transaction from the 2021–2025 historical worksheet and the 2026 Sales worksheet is classified together.",
+            "The 2021–2025 history, 2026 Sales worksheet and dedicated Renewal data worksheet are classified together; records without an agent name are excluded.",
         )
 
         # df_sales is the combined sales dataset. Historical rows keep Clean_Phone
@@ -1941,12 +2168,38 @@ if is_ready:
         # Classification_Phone brings the separate historical identifier into
         # this classification-only view.
         df_class_sales_all = df_sales.copy()
+        if not df_renewal_sales.empty:
+            df_class_sales_all = pd.concat(
+                [df_class_sales_all, df_renewal_sales], ignore_index=True, sort=False
+            )
+        renewal_sheet_rows_loaded = int(len(df_renewal_sales))
+        classification_rows_without_agent = 0
+
         if not df_class_sales_all.empty:
+            # A transaction is counted only when a usable agent name is present.
+            # Apply this before repeat-sale sequencing so agent-less rows cannot
+            # inflate totals or falsely establish an earlier completed sale.
+            raw_agent_names = (
+                df_class_sales_all.get('Agent', pd.Series('', index=df_class_sales_all.index))
+                .fillna('').astype(str).str.strip()
+            )
+            invalid_agent_names = {
+                '', 'nan', 'none', 'null', 'unassigned', 'not assigned', 'n/a', 'na', 'unknown', '-', '--', '0'
+            }
+            has_valid_agent = ~raw_agent_names.str.casefold().isin(invalid_agent_names)
+            classification_rows_without_agent = int((~has_valid_agent).sum())
+            df_class_sales_all = df_class_sales_all.loc[has_valid_agent].copy().reset_index(drop=True)
+
             class_is_2026 = df_class_sales_all.get(
                 'Is_2026_Sales', pd.Series(False, index=df_class_sales_all.index)
             ).fillna(False).astype(bool)
-            df_class_sales_all['Classification_Data_Source'] = np.where(
-                class_is_2026, '2026 Sales', 'Historical Sales (2021–2025)'
+            class_is_renewal_sheet = df_class_sales_all.get(
+                'Is_Renewal_Sheet', pd.Series(False, index=df_class_sales_all.index)
+            ).fillna(False).astype(bool)
+            df_class_sales_all['Classification_Data_Source'] = np.select(
+                [class_is_renewal_sheet, class_is_2026],
+                ['Renewal Data Sheet', '2026 Sales'],
+                default='Historical Sales (2021–2025)',
             )
 
             current_phones = (
@@ -2018,12 +2271,16 @@ if is_ready:
             else:
                 sale_source_text = pd.Series('', index=df_class_sales_all.index, dtype='object')
 
-            # Renewal is assigned only to 2026 transactions whose Sale Source
-            # explicitly contains the word "Renewal". The historical worksheet
-            # is not inferred to contain renewals because the rule supplied for
-            # this category specifically refers to the 2026 Sale Source field.
-            is_renewal = class_is_2026 & sale_source_text.str.contains(
-                'renewal', case=False, regex=False, na=False
+            # Every valid-agent row from the dedicated Renewal worksheet is
+            # Renewal. In addition, 2026 Sales rows remain Renewal when their
+            # Sale Source text contains the word 'Renewal'.
+            class_is_renewal_sheet = df_class_sales_all.get(
+                'Is_Renewal_Sheet', pd.Series(False, index=df_class_sales_all.index)
+            ).fillna(False).astype(bool)
+            is_renewal = class_is_renewal_sheet | (
+                class_is_2026 & sale_source_text.str.contains(
+                    'renewal', case=False, regex=False, na=False
+                )
             )
             has_prior_sale = pd.to_numeric(
                 df_class_sales_all['Prior_Sales_Count'], errors='coerce'
@@ -2075,7 +2332,7 @@ if is_ready:
                 if category in selected_class_categories
             ]
 
-            historical_class_mask = ~class_is_2026
+            historical_class_mask = ~class_is_2026 & ~class_is_renewal_sheet
             historical_rows_scanned = int(historical_class_mask.sum())
             historical_phone_rows = int(
                 df_class_sales_all.loc[historical_class_mask, 'Classification_Phone'].ne('').sum()
@@ -2091,15 +2348,49 @@ if is_ready:
             )
             current_sales_rows = int(class_is_2026.sum())
             unmatchable_phone_rows = int(df_class_sales_all['Classification_Phone'].eq('').sum())
+            included_renewal_sheet_rows = int(class_is_renewal_sheet.sum())
+            classification_rows_without_date = int(
+                pd.to_datetime(df_class_sales_all['Parsed_Date'], errors='coerce').isna().sum()
+            )
+            renewal_agent_source = '—'
+            renewal_date_source = '—'
+            if renewal_sheet_rows_loaded:
+                renewal_agent_source = (
+                    str(df_renewal_sales['Renewal_Source_Agent_Column'].iloc[0])
+                    if 'Renewal_Source_Agent_Column' in df_renewal_sales.columns else 'NOT DETECTED'
+                )
+                renewal_date_source = (
+                    str(df_renewal_sales['Renewal_Source_Date_Column'].iloc[0])
+                    if 'Renewal_Source_Date_Column' in df_renewal_sales.columns else 'NOT DETECTED'
+                )
+                if renewal_agent_source == 'NOT DETECTED':
+                    st.error(
+                        'The Renewal worksheet was loaded, but no recognised agent-name column was found. '
+                        'Its rows are therefore excluded by the rule requiring a named agent. '
+                        'Please check the renewal sheet header or add its agent column name to the script aliases.'
+                    )
+                if renewal_date_source == 'NOT DETECTED':
+                    st.warning(
+                        'No sale-date or month column was detected in the Renewal worksheet. '
+                        'Those rows cannot be placed accurately in the monthly classification table.'
+                    )
             st.caption(
                 f"Classification coverage: {historical_rows_scanned:,} historical (2021–2025) "
-                f"transactions + {current_sales_rows:,} 2026 transactions = "
-                f"{len(df_class_sales_all):,} transactions loaded. Historical phone coverage: "
-                f"{historical_phone_rows:,} rows with usable phones, including "
-                f"{historical_live_phone_rows:,} accepted/live rows and "
+                f"transactions + {current_sales_rows:,} 2026 Sales transactions + "
+                f"{included_renewal_sheet_rows:,} Renewal-sheet transactions = "
+                f"{len(df_class_sales_all):,} transactions included. {classification_rows_without_agent:,} "
+                f"rows excluded because no agent name was present (Renewal sheet rows loaded: "
+                f"{renewal_sheet_rows_loaded:,}). Historical phone coverage: {historical_phone_rows:,} "
+                f"rows with usable phones, including {historical_live_phone_rows:,} accepted/live rows and "
                 f"{historical_unique_phones:,} distinct phone numbers. "
-                f"{unmatchable_phone_rows:,} records across both datasets have no usable phone number."
+                f"{unmatchable_phone_rows:,} included records have no usable phone number. "
+                f"{classification_rows_without_date:,} included rows have no usable sale date. "
+                f"Renewal worksheet field mapping: Agent = {renewal_agent_source}; Date/Month = {renewal_date_source}."
             )
+            if classification_rows_without_date:
+                st.warning(
+                    f"{classification_rows_without_date:,} transactions have no usable date and cannot be placed in the date-filtered monthly classification table. Check the Date/Month fields, especially in the Renewal worksheet."
+                )
             if historical_rows_scanned and historical_phone_rows == 0:
                 st.warning(
                     "No usable phone numbers were detected in the historical 2021–2025 sales data. "
@@ -2268,8 +2559,8 @@ if is_ready:
                     'Total Sales': st.column_config.TextColumn('Total Sales', help='Number of transactions in the selected categories.'),
                     'Leads': st.column_config.TextColumn('Leads', help='First 2026 sales matched to a phone number in the selected branch of the Leads sheet, with no earlier accepted sale.'),
                     'New Sale': st.column_config.TextColumn('New Sale', help='First recorded transaction for the phone across the available 2021–2026 history, not matched to the 2026 Leads sheet and not marked as Renewal.'),
-                    'Renewal': st.column_config.TextColumn('Renewal', help='2026 Sale Source contains the term Renewal, case-insensitively.'),
-                    'Manual Paid': st.column_config.TextColumn('Manual Paid', help='An earlier accepted/live sale exists for the phone in the 2021–2026 history and the current row is not marked as Renewal.'),
+                    'Renewal': st.column_config.TextColumn('Renewal', help='All records with a valid agent name from the separate Renewal data worksheet, plus 2026 Sales rows whose Sale Source contains the term Renewal.'),
+                    'Manual Paid': st.column_config.TextColumn('Manual Paid', help='An earlier accepted/live sale exists for the phone in the 2021–2026 sales history and the current row is not marked as Renewal.'),
                     'Live': st.column_config.TextColumn('Live', help='Live transactions within the selected categories.'),
                     'Cancelled': st.column_config.TextColumn('Cancelled', help='Cancelled transactions within the selected categories.'),
                     'Pending': st.column_config.TextColumn('Pending', help='Pending transactions within the selected categories.'),
@@ -2303,7 +2594,7 @@ if is_ready:
                     unsafe_allow_html=True,
                 )
 
-                with st.expander('View classified 2021–2026 sales transactions'):
+                with st.expander('View classified 2021–2026 sales transactions, including the Renewal worksheet'):
                     detail_columns = [
                         'Classification_Data_Source',
                         'Parsed_Date',
