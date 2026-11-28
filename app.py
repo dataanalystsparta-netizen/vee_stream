@@ -1912,9 +1912,19 @@ if is_ready:
     # WORKSPACE TAB 3: LEADS CONVERSION STATUS
     # ==========================================
     with tab_conversion:
-        left_c_filt, right_c_space = st.columns([1, 1])
+        classification_category_options = ['Leads', 'New Sale', 'Renewal', 'Manual Paid']
+        left_c_filt, middle_class_filt, right_c_space = st.columns([1, 1.6, 1])
         with left_c_filt:
             selected_conv_source = st.selectbox("Lead Distribution Branch", ["All Sources", "Delhi", "Ranchi"], key="conv_src_filter")
+        with middle_class_filt:
+            selected_class_categories = st.multiselect(
+                "Sales categories to include",
+                options=classification_category_options,
+                default=classification_category_options,
+                key="sales_classification_category_filter",
+                help="Choose which sale categories to include in the Monthly Sales Classification table and its transaction details.",
+                placeholder="Select categories...",
+            )
         with right_c_space:
             st.markdown('<div class="vr-filter-label">SALES CLASSIFICATION PERIOD · 2021–2026</div>', unsafe_allow_html=True)
 
@@ -2050,8 +2060,20 @@ if is_ready:
                 month_col='Sale_Month_Display',
             )
             class_total = len(df_class_sales_filtered)
-            category_order = ['Leads', 'New Sale', 'Renewal', 'Manual Paid']
+            category_order = classification_category_options
             category_counts = df_class_sales_filtered['Sale_Category'].value_counts().to_dict()
+
+            # The category selector controls the monthly summary and its drilldown.
+            # Status counts, total sales, and revenue are recalculated from this
+            # filtered transaction set so they remain consistent with the selected
+            # categories rather than showing totals from excluded categories.
+            df_class_sales_table = df_class_sales_filtered[
+                df_class_sales_filtered['Sale_Category'].isin(selected_class_categories)
+            ].copy()
+            visible_category_order = [
+                category for category in category_order
+                if category in selected_class_categories
+            ]
 
             historical_class_mask = ~class_is_2026
             historical_rows_scanned = int(historical_class_mask.sum())
@@ -2119,13 +2141,17 @@ if is_ready:
 
             section_header(
                 "Monthly Sales Classification",
-                "Category percentages are calculated against all sales transactions in each reporting month from 2021 through 2026.",
+                "Category, payment-status and revenue figures are recalculated using only the selected categories.",
+            )
+            st.caption(
+                "The KPI cards above retain all-category totals. The category selection filters the monthly table and the transaction detail below."
             )
 
-            if not df_class_sales_filtered.empty:
+            if not df_class_sales_table.empty:
                 class_rows = []
-                class_period_live_revenue = float(df_class_sales_filtered['Live_Amount'].sum())
-                monthly_class_groups = df_class_sales_filtered.dropna(subset=['Sale_Month']).groupby('Sale_Month')
+                class_table_total = len(df_class_sales_table)
+                class_period_live_revenue = float(df_class_sales_table['Live_Amount'].sum())
+                monthly_class_groups = df_class_sales_table.dropna(subset=['Sale_Month']).groupby('Sale_Month')
 
                 def classification_count_display(count, denominator):
                     # Keep empty outcomes visually quiet instead of showing 0 (0.0%).
@@ -2137,7 +2163,7 @@ if is_ready:
                 for sale_month, month_frame in sorted(monthly_class_groups, key=lambda item: item[0], reverse=True):
                     month_total = len(month_frame)
                     row = {'Month': pd.Timestamp(sale_month).strftime('%b %Y')}
-                    for category in category_order:
+                    for category in visible_category_order:
                         count = int((month_frame['Sale_Category'] == category).sum())
                         row[category] = classification_count_display(count, month_total)
                     for status in ['Live', 'Cancelled', 'Pending']:
@@ -2153,13 +2179,13 @@ if is_ready:
                     class_rows.append(row)
 
                 total_row = {'Month': 'TOTAL'}
-                for category in category_order:
-                    count = int((df_class_sales_filtered['Sale_Category'] == category).sum())
-                    total_row[category] = classification_count_display(count, class_total)
+                for category in visible_category_order:
+                    count = int((df_class_sales_table['Sale_Category'] == category).sum())
+                    total_row[category] = classification_count_display(count, class_table_total)
                 for status in ['Live', 'Cancelled', 'Pending']:
-                    count = int((df_class_sales_filtered['Cleaned_Payment_Status'] == status).sum())
-                    total_row[status] = classification_count_display(count, class_total)
-                total_row['Total Sales'] = f"{class_total:,}"
+                    count = int((df_class_sales_table['Cleaned_Payment_Status'] == status).sum())
+                    total_row[status] = classification_count_display(count, class_table_total)
+                total_row['Total Sales'] = f"{class_table_total:,}"
                 total_row['Live Revenue'] = (
                     f"£{class_period_live_revenue:,.2f} (100.0%)"
                     if class_period_live_revenue else "-"
@@ -2167,7 +2193,7 @@ if is_ready:
 
                 class_table = pd.DataFrame(
                     class_rows + [total_row],
-                    columns=['Month', 'Total Sales'] + category_order + ['Live', 'Cancelled', 'Pending', 'Live Revenue'],
+                    columns=['Month', 'Total Sales'] + visible_category_order + ['Live', 'Cancelled', 'Pending', 'Live Revenue'],
                 )
 
                 # Colour each classification/status measure with its own semantic colour.
@@ -2194,6 +2220,8 @@ if is_ready:
 
                 styled_class_table = class_table.style
                 for class_column, class_colour in classification_status_colours.items():
+                    if class_column not in class_table.columns:
+                        continue
                     month_values = [
                         _monthly_raw_number(value)
                         for row_index, value in class_table[class_column].items()
@@ -2227,19 +2255,24 @@ if is_ready:
                     axis=1,
                 )
 
+                class_column_config = {
+                    'Month': st.column_config.TextColumn('Month'),
+                    'Total Sales': st.column_config.TextColumn('Total Sales', help='Number of transactions in the selected categories.'),
+                    'Leads': st.column_config.TextColumn('Leads', help='First 2026 sales matched to a phone number in the selected branch of the Leads sheet, with no earlier accepted sale.'),
+                    'New Sale': st.column_config.TextColumn('New Sale', help='First recorded transaction for the phone across the available 2021–2026 history, not matched to the 2026 Leads sheet and not marked as Renewal.'),
+                    'Renewal': st.column_config.TextColumn('Renewal', help='2026 Sale Source contains the term Renewal, case-insensitively.'),
+                    'Manual Paid': st.column_config.TextColumn('Manual Paid', help='An earlier accepted/live sale exists for the phone in the 2021–2026 history and the current row is not marked as Renewal.'),
+                    'Live': st.column_config.TextColumn('Live', help='Live transactions within the selected categories.'),
+                    'Cancelled': st.column_config.TextColumn('Cancelled', help='Cancelled transactions within the selected categories.'),
+                    'Pending': st.column_config.TextColumn('Pending', help='Pending transactions within the selected categories.'),
+                    'Live Revenue': st.column_config.TextColumn('Live Revenue', help='Live revenue and its share of total live revenue within the selected categories and period.'),
+                }
                 st.dataframe(
                     styled_class_table,
                     column_config={
-                        'Month': st.column_config.TextColumn('Month'),
-                        'Total Sales': st.column_config.TextColumn('Total Sales'),
-                        'Leads': st.column_config.TextColumn('Leads', help='First 2026 sales matched to a phone number in the selected branch of the Leads sheet, with no earlier accepted sale.'),
-                        'New Sale': st.column_config.TextColumn('New Sale', help='First recorded transaction for the phone across the available 2021–2026 history, not matched to the 2026 Leads sheet and not marked as Renewal.'),
-                        'Renewal': st.column_config.TextColumn('Renewal', help='2026 Sale Source contains the term Renewal, case-insensitively.'),
-                        'Manual Paid': st.column_config.TextColumn('Manual Paid', help='An earlier accepted/live sale exists for the phone in the 2021–2026 history and the current row is not marked as Renewal.'),
-                        'Live': st.column_config.TextColumn('Live', help='Transactions with Payment Status classified as Live / Accepted.'),
-                        'Cancelled': st.column_config.TextColumn('Cancelled'),
-                        'Pending': st.column_config.TextColumn('Pending'),
-                        'Live Revenue': st.column_config.TextColumn('Live Revenue', help='Live revenue and its share of total live revenue in the selected classification period.'),
+                        column: config
+                        for column, config in class_column_config.items()
+                        if column in class_table.columns
                     },
                     hide_index=True,
                     use_container_width=True,
@@ -2268,8 +2301,8 @@ if is_ready:
                         'Cleaned_Payment_Status': 'Payment Status',
                         'Parsed_Amount': 'Amount',
                     }
-                    detail_columns = [c for c in detail_columns if c in df_class_sales_filtered.columns]
-                    detail_frame = df_class_sales_filtered[detail_columns].copy().rename(columns=detail_rename)
+                    detail_columns = [c for c in detail_columns if c in df_class_sales_table.columns]
+                    detail_frame = df_class_sales_table[detail_columns].copy().rename(columns=detail_rename)
                     st.dataframe(
                         detail_frame,
                         column_config={
@@ -2281,7 +2314,10 @@ if is_ready:
                         height=420,
                     )
             else:
-                st.info('No sales transactions are available for the selected sale-date filter.')
+                if not selected_class_categories:
+                    st.info('Select at least one sales category to display the monthly classification table.')
+                else:
+                    st.info('No sales transactions match the selected categories and sale-date filter.')
         else:
             st.info('No historical or 2026 sales records are available for classification.')
 
