@@ -2162,7 +2162,10 @@ if is_ready:
 
                 for sale_month, month_frame in sorted(monthly_class_groups, key=lambda item: item[0], reverse=True):
                     month_total = len(month_frame)
-                    row = {'Month': pd.Timestamp(sale_month).strftime('%b %Y')}
+                    # Keep the backing value as a real date. A display string such
+                    # as 'April 2022' is sorted alphabetically by Streamlit; a
+                    # DateColumn sorts the same rows chronologically instead.
+                    row = {'Month': pd.Timestamp(sale_month)}
                     for category in visible_category_order:
                         count = int((month_frame['Sale_Category'] == category).sum())
                         row[category] = classification_count_display(count, month_total)
@@ -2191,10 +2194,15 @@ if is_ready:
                     if class_period_live_revenue else "-"
                 )
 
-                class_table = pd.DataFrame(
-                    class_rows + [total_row],
-                    columns=['Month', 'Total Sales'] + visible_category_order + ['Live', 'Cancelled', 'Pending', 'Live Revenue'],
+                class_table_columns = (
+                    ['Month', 'Total Sales'] + visible_category_order
+                    + ['Live', 'Cancelled', 'Pending', 'Live Revenue']
                 )
+                # Keep the sortable monthly table date-typed. The period total
+                # is rendered separately below so the Month column never mixes
+                # dates with the text value 'TOTAL'.
+                class_table = pd.DataFrame(class_rows, columns=class_table_columns)
+                class_total_table = pd.DataFrame([total_row], columns=class_table_columns)
 
                 # Colour each classification/status measure with its own semantic colour.
                 # Revenue uses a separate blue shade. The intensity can be switched
@@ -2256,7 +2264,7 @@ if is_ready:
                 )
 
                 class_column_config = {
-                    'Month': st.column_config.TextColumn('Month'),
+                    'Month': st.column_config.DateColumn('Month', format='MMM YYYY'),
                     'Total Sales': st.column_config.TextColumn('Total Sales', help='Number of transactions in the selected categories.'),
                     'Leads': st.column_config.TextColumn('Leads', help='First 2026 sales matched to a phone number in the selected branch of the Leads sheet, with no earlier accepted sale.'),
                     'New Sale': st.column_config.TextColumn('New Sale', help='First recorded transaction for the phone across the available 2021–2026 history, not matched to the 2026 Leads sheet and not marked as Renewal.'),
@@ -2276,6 +2284,23 @@ if is_ready:
                     },
                     hide_index=True,
                     use_container_width=True,
+                )
+
+                # Render TOTAL as a fixed, non-sortable footer directly beneath
+                # the monthly rows. The month rows above retain true datetime
+                # values, so sorting the Month header is always chronological.
+                total_cells_html = ''.join(
+                    '<td style="padding:10px 12px;border-top:2px solid #64748b;'
+                    'font-weight:800;color:#172033;white-space:nowrap;">'
+                    f'{html_escape(str(class_total_table.iloc[0][column]))}</td>'
+                    for column in class_table_columns
+                )
+                st.markdown(
+                    '<div style="width:100%;overflow-x:auto;">'
+                    '<table style="width:100%;border-collapse:collapse;table-layout:auto;'
+                    'background:#fff;font-size:12px;">'
+                    f'<tbody><tr>{total_cells_html}</tr></tbody></table></div>',
+                    unsafe_allow_html=True,
                 )
 
                 with st.expander('View classified 2021–2026 sales transactions'):
