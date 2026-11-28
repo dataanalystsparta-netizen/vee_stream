@@ -1307,7 +1307,7 @@ if is_ready:
     tab_leads, tab_sales, tab_conversion = st.tabs([
         "📊  Leads Quality", 
         "💰  Sales Verification", 
-        "🔄  Lead Conversion"
+        "📊  Sales Classification"
     ])
     
     # ==========================================
@@ -2124,36 +2124,111 @@ if is_ready:
 
             if not df_class_sales_filtered.empty:
                 class_rows = []
+                class_period_live_revenue = float(df_class_sales_filtered['Live_Amount'].sum())
                 monthly_class_groups = df_class_sales_filtered.dropna(subset=['Sale_Month']).groupby('Sale_Month')
+
+                def classification_count_display(count, denominator):
+                    # Keep empty outcomes visually quiet instead of showing 0 (0.0%).
+                    if int(count) == 0:
+                        return "-"
+                    percentage = (int(count) / denominator * 100) if denominator else 0.0
+                    return f"{int(count):,} ({percentage:.1f}%)"
+
                 for sale_month, month_frame in sorted(monthly_class_groups, key=lambda item: item[0], reverse=True):
                     month_total = len(month_frame)
                     row = {'Month': pd.Timestamp(sale_month).strftime('%b %Y')}
                     for category in category_order:
                         count = int((month_frame['Sale_Category'] == category).sum())
-                        row[category] = f"{count:,} ({(count / month_total * 100) if month_total else 0:.1f}%)"
+                        row[category] = classification_count_display(count, month_total)
                     for status in ['Live', 'Cancelled', 'Pending']:
                         count = int((month_frame['Cleaned_Payment_Status'] == status).sum())
-                        row[status] = f"{count:,} ({(count / month_total * 100) if month_total else 0:.1f}%)"
+                        row[status] = classification_count_display(count, month_total)
                     row['Total Sales'] = f"{month_total:,}"
-                    row['Live Revenue'] = f"£{month_frame['Live_Amount'].sum():,.2f}"
+                    month_live_revenue = float(month_frame['Live_Amount'].sum())
+                    month_revenue_share = (month_live_revenue / class_period_live_revenue * 100) if class_period_live_revenue else 0.0
+                    row['Live Revenue'] = (
+                        f"£{month_live_revenue:,.2f} ({month_revenue_share:.1f}%)"
+                        if month_live_revenue else "-"
+                    )
                     class_rows.append(row)
 
                 total_row = {'Month': 'TOTAL'}
                 for category in category_order:
                     count = int((df_class_sales_filtered['Sale_Category'] == category).sum())
-                    total_row[category] = f"{count:,} ({(count / class_total * 100) if class_total else 0:.1f}%)"
+                    total_row[category] = classification_count_display(count, class_total)
                 for status in ['Live', 'Cancelled', 'Pending']:
                     count = int((df_class_sales_filtered['Cleaned_Payment_Status'] == status).sum())
-                    total_row[status] = f"{count:,} ({(count / class_total * 100) if class_total else 0:.1f}%)"
+                    total_row[status] = classification_count_display(count, class_total)
                 total_row['Total Sales'] = f"{class_total:,}"
-                total_row['Live Revenue'] = f"£{df_class_sales_filtered['Live_Amount'].sum():,.2f}"
+                total_row['Live Revenue'] = (
+                    f"£{class_period_live_revenue:,.2f} (100.0%)"
+                    if class_period_live_revenue else "-"
+                )
 
                 class_table = pd.DataFrame(
                     class_rows + [total_row],
                     columns=['Month', 'Total Sales'] + category_order + ['Live', 'Cancelled', 'Pending', 'Live Revenue'],
                 )
+
+                # Colour each classification/status measure with its own semantic colour.
+                # Revenue uses a separate blue shade. The intensity can be switched
+                # between absolute values and the percentage shown in each cell.
+                classification_gradient_mode = st.radio(
+                    "Gradient intensity",
+                    ["Based on values", "Based on %"],
+                    horizontal=True,
+                    index=1,
+                    key="sales_classification_monthly_gradient_mode",
+                    help="Choose whether colour intensity follows each month's counts / revenue or the displayed percentages.",
+                )
+                classification_status_colours = {
+                    'Leads': '#3b82f6',
+                    'New Sale': '#3b82f6',
+                    'Renewal': '#3b82f6',
+                    'Manual Paid': '#3b82f6',
+                    'Live': '#16a34a',
+                    'Cancelled': '#dc2626',
+                    'Pending': '#eab308',
+                    'Live Revenue': '#60a5fa',
+                }
+
+                styled_class_table = class_table.style
+                for class_column, class_colour in classification_status_colours.items():
+                    month_values = [
+                        _monthly_raw_number(value)
+                        for row_index, value in class_table[class_column].items()
+                        if str(class_table.at[row_index, 'Month']).upper() != 'TOTAL'
+                    ]
+                    month_values = [value for value in month_values if value is not None and np.isfinite(value)]
+                    class_value_min = min(month_values) if month_values else None
+                    class_value_max = max(month_values) if month_values else None
+
+                    styled_class_table = styled_class_table.apply(
+                        lambda values, colour=class_colour, mode=classification_gradient_mode,
+                               value_min=class_value_min, value_max=class_value_max, column=class_column: [
+                            "" if str(class_table.at[row_index, 'Month']).upper() == 'TOTAL'
+                            else _monthly_cell_gradient(
+                                value, colour, mode=mode,
+                                value_min=value_min, value_max=value_max,
+                            )
+                            for row_index, value in values.items()
+                        ],
+                        axis=0,
+                        subset=[class_column],
+                    )
+
+                styled_class_table = styled_class_table.set_properties(**{"font-weight": "600"})
+                styled_class_table = styled_class_table.apply(
+                    lambda row: [
+                        "font-weight:800; border-top:2px solid #64748b; background-color:#ffffff; color:#172033;"
+                        if str(row.get('Month', '')).upper() == 'TOTAL' else ""
+                        for _ in row
+                    ],
+                    axis=1,
+                )
+
                 st.dataframe(
-                    class_table,
+                    styled_class_table,
                     column_config={
                         'Month': st.column_config.TextColumn('Month'),
                         'Total Sales': st.column_config.TextColumn('Total Sales'),
@@ -2164,7 +2239,7 @@ if is_ready:
                         'Live': st.column_config.TextColumn('Live', help='Transactions with Payment Status classified as Live / Accepted.'),
                         'Cancelled': st.column_config.TextColumn('Cancelled'),
                         'Pending': st.column_config.TextColumn('Pending'),
-                        'Live Revenue': st.column_config.TextColumn('Live Revenue'),
+                        'Live Revenue': st.column_config.TextColumn('Live Revenue', help='Live revenue and its share of total live revenue in the selected classification period.'),
                     },
                     hide_index=True,
                     use_container_width=True,
