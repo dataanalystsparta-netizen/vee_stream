@@ -2451,11 +2451,17 @@ if is_ready:
                     percentage = (int(count) / denominator * 100) if denominator else 0.0
                     return f"{int(count):,} ({percentage:.1f}%)"
 
+                monthly_class_agent_details = {}
+                class_agent_detail_columns = (
+                    ["Agent", "Total Sales"]
+                    + visible_category_order
+                    + ["Live", "Cancelled", "Pending", "Live Revenue"]
+                )
+
                 for sale_month, month_frame in sorted(monthly_class_groups, key=lambda item: item[0], reverse=True):
                     month_total = len(month_frame)
-                    # Keep the backing value as a real date. A display string such
-                    # as 'April 2022' is sorted alphabetically by Streamlit; a
-                    # DateColumn sorts the same rows chronologically instead.
+                    # Keep the backing value as a real date. The expandable renderer
+                    # formats it as MMM YYYY and sorts by its timestamp, not alphabetically.
                     row = {'Month': pd.Timestamp(sale_month)}
                     for category in visible_category_order:
                         count = int((month_frame['Sale_Category'] == category).sum())
@@ -2471,6 +2477,57 @@ if is_ready:
                         if month_live_revenue else "-"
                     )
                     class_rows.append(row)
+
+                    # Agent detail uses exactly the same date/category-filtered
+                    # transaction rows as the parent month. Category and payment
+                    # percentages are calculated against that agent's selected
+                    # monthly sales; revenue share is the agent's contribution to
+                    # the selected month's live revenue.
+                    agent_detail_rows = []
+                    agent_month_live_revenue = month_live_revenue
+                    agent_group_source = month_frame.copy()
+                    agent_group_source['Agent'] = (
+                        agent_group_source['Agent'].fillna('').astype(str).str.strip()
+                    )
+                    for agent_name, agent_frame in agent_group_source.groupby('Agent', sort=False):
+                        if not agent_name or agent_name.casefold() in {
+                            'nan', 'none', 'null', 'unassigned', 'not assigned', 'n/a', 'na', 'unknown', '-', '--', '0'
+                        }:
+                            continue
+                        agent_total = len(agent_frame)
+                        agent_row = {
+                            'Agent': agent_name,
+                            'Total Sales': f"{agent_total:,}",
+                        }
+                        for category in visible_category_order:
+                            count = int((agent_frame['Sale_Category'] == category).sum())
+                            agent_row[category] = classification_count_display(count, agent_total)
+                        for status in ['Live', 'Cancelled', 'Pending']:
+                            count = int((agent_frame['Cleaned_Payment_Status'] == status).sum())
+                            agent_row[status] = classification_count_display(count, agent_total)
+                        agent_live_revenue = float(agent_frame['Live_Amount'].sum())
+                        agent_revenue_share = (
+                            agent_live_revenue / agent_month_live_revenue * 100
+                            if agent_month_live_revenue else 0.0
+                        )
+                        agent_row['Live Revenue'] = (
+                            f"£{agent_live_revenue:,.2f} ({agent_revenue_share:.1f}%)"
+                            if agent_live_revenue else "-"
+                        )
+                        agent_row['_sales_sort'] = agent_total
+                        agent_detail_rows.append(agent_row)
+
+                    # Highest transaction volume first, then agent name for a stable tie-break.
+                    agent_detail_rows.sort(
+                        key=lambda item: (-item['_sales_sort'], str(item['Agent']).casefold())
+                    )
+                    for agent_row in agent_detail_rows:
+                        agent_row.pop('_sales_sort', None)
+                    month_key = pd.Timestamp(sale_month).strftime('%Y-%m')
+                    monthly_class_agent_details[month_key] = pd.DataFrame(
+                        agent_detail_rows,
+                        columns=class_agent_detail_columns,
+                    )
 
                 total_row = {'Month': 'TOTAL'}
                 for category in visible_category_order:
@@ -2489,22 +2546,18 @@ if is_ready:
                     ['Month', 'Total Sales'] + visible_category_order
                     + ['Live', 'Cancelled', 'Pending', 'Live Revenue']
                 )
-                # Keep the sortable monthly table date-typed. The period total
-                # is rendered separately below so the Month column never mixes
-                # dates with the text value 'TOTAL'.
+                # Keep the parent month values as real dates. The shared expandable
+                # renderer retains chronological month sorting and a fixed TOTAL row.
                 class_table = pd.DataFrame(class_rows, columns=class_table_columns)
                 class_total_table = pd.DataFrame([total_row], columns=class_table_columns)
 
-                # Colour each classification/status measure with its own semantic colour.
-                # Revenue uses a separate blue shade. The intensity can be switched
-                # between absolute values and the percentage shown in each cell.
                 classification_gradient_mode = st.radio(
                     "Gradient intensity",
                     ["Based on values", "Based on %"],
                     horizontal=True,
                     index=1,
                     key="sales_classification_monthly_gradient_mode",
-                    help="Choose whether colour intensity follows each month's counts / revenue or the displayed percentages.",
+                    help="Choose whether colour intensity follows each month's counts / revenue or the displayed percentage.",
                 )
                 classification_status_colours = {
                     'Leads': '#3b82f6',
@@ -2515,83 +2568,25 @@ if is_ready:
                     'Cancelled': '#dc2626',
                     'Pending': '#eab308',
                     'Live Revenue': '#60a5fa',
+                    # Total Sales is intentionally neutral; the semantic gradients
+                    # are reserved for the classification, status and revenue columns.
+                    'Total Sales': '#ffffff',
                 }
 
-                styled_class_table = class_table.style
-                for class_column, class_colour in classification_status_colours.items():
-                    if class_column not in class_table.columns:
-                        continue
-                    month_values = [
-                        _monthly_raw_number(value)
-                        for row_index, value in class_table[class_column].items()
-                        if str(class_table.at[row_index, 'Month']).upper() != 'TOTAL'
-                    ]
-                    month_values = [value for value in month_values if value is not None and np.isfinite(value)]
-                    class_value_min = min(month_values) if month_values else None
-                    class_value_max = max(month_values) if month_values else None
-
-                    styled_class_table = styled_class_table.apply(
-                        lambda values, colour=class_colour, mode=classification_gradient_mode,
-                               value_min=class_value_min, value_max=class_value_max, column=class_column: [
-                            "" if str(class_table.at[row_index, 'Month']).upper() == 'TOTAL'
-                            else _monthly_cell_gradient(
-                                value, colour, mode=mode,
-                                value_min=value_min, value_max=value_max,
-                            )
-                            for row_index, value in values.items()
-                        ],
-                        axis=0,
-                        subset=[class_column],
-                    )
-
-                styled_class_table = styled_class_table.set_properties(**{"font-weight": "600"})
-                styled_class_table = styled_class_table.apply(
-                    lambda row: [
-                        "font-weight:800; border-top:2px solid #64748b; background-color:#ffffff; color:#172033;"
-                        if str(row.get('Month', '')).upper() == 'TOTAL' else ""
-                        for _ in row
-                    ],
-                    axis=1,
+                st.caption(
+                    "Use the + button beside a month to reveal agent-wise sales classification, "
+                    "payment-status and live-revenue performance. Agent percentages use each "
+                    "agent's selected monthly sales; live-revenue percentages show the agent's "
+                    "share of that month's live revenue."
                 )
-
-                class_column_config = {
-                    'Month': st.column_config.DateColumn('Month', format='MMM YYYY'),
-                    'Total Sales': st.column_config.TextColumn('Total Sales', help='Number of transactions in the selected categories.'),
-                    'Leads': st.column_config.TextColumn('Leads', help='First 2026 sales matched to a phone number in the selected branch of the Leads sheet, with no earlier accepted sale.'),
-                    'New Sale': st.column_config.TextColumn('New Sale', help='First recorded transaction for the phone across the available 2021–2026 history, not matched to the 2026 Leads sheet and not marked as Renewal.'),
-                    'Renewal': st.column_config.TextColumn('Renewal', help='All records with a valid agent name from the separate Renewal data worksheet, plus 2026 Sales rows whose Sale Source contains the term Renewal.'),
-                    'Manual Paid': st.column_config.TextColumn('Manual Paid', help='An earlier accepted/live sale exists for the phone in the 2021–2026 sales history and the current row is not marked as Renewal.'),
-                    'Live': st.column_config.TextColumn('Live', help='Live transactions within the selected categories.'),
-                    'Cancelled': st.column_config.TextColumn('Cancelled', help='Cancelled transactions within the selected categories.'),
-                    'Pending': st.column_config.TextColumn('Pending', help='Pending transactions within the selected categories.'),
-                    'Live Revenue': st.column_config.TextColumn('Live Revenue', help='Live revenue and its share of total live revenue within the selected categories and period.'),
-                }
-                st.dataframe(
-                    styled_class_table,
-                    column_config={
-                        column: config
-                        for column, config in class_column_config.items()
-                        if column in class_table.columns
-                    },
-                    hide_index=True,
-                    use_container_width=True,
-                )
-
-                # Render TOTAL as a fixed, non-sortable footer directly beneath
-                # the monthly rows. The month rows above retain true datetime
-                # values, so sorting the Month header is always chronological.
-                total_cells_html = ''.join(
-                    '<td style="padding:10px 12px;border-top:2px solid #64748b;'
-                    'font-weight:800;color:#172033;white-space:nowrap;">'
-                    f'{html_escape(str(class_total_table.iloc[0][column]))}</td>'
-                    for column in class_table_columns
-                )
-                st.markdown(
-                    '<div style="width:100%;overflow-x:auto;">'
-                    '<table style="width:100%;border-collapse:collapse;table-layout:auto;'
-                    'background:#fff;font-size:12px;">'
-                    f'<tbody><tr>{total_cells_html}</tr></tbody></table></div>',
-                    unsafe_allow_html=True,
+                render_expandable_monthly_summary(
+                    class_table,
+                    class_total_table,
+                    monthly_class_agent_details,
+                    classification_status_colours,
+                    classification_gradient_mode,
+                    "vee-sales-classification-monthly-expandable",
+                    detail_first_column_label="Sales Agent",
                 )
 
                 with st.expander('View classified 2021–2026 sales transactions, including the Renewal worksheet'):
