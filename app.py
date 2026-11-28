@@ -1916,31 +1916,82 @@ if is_ready:
         with left_c_filt:
             selected_conv_source = st.selectbox("Lead Distribution Branch", ["All Sources", "Delhi", "Ranchi"], key="conv_src_filter")
         with right_c_space:
-            st.markdown('<div class="vr-filter-label">CONVERSION COHORT DATE</div>', unsafe_allow_html=True)
+            st.markdown('<div class="vr-filter-label">SALES CLASSIFICATION PERIOD · 2021–2026</div>', unsafe_allow_html=True)
 
         # ==============================================================================
-        # SALES CLASSIFICATION: ALL 2026 SALES WORKSHEET TRANSACTIONS
+        # SALES CLASSIFICATION: COMPLETE 2021–2026 SALES HISTORY
         # ==============================================================================
         section_header(
             "Sales Classification",
-            "Every 2026 Sales transaction is classified using the complete 2021–2026 customer sales history.",
+            "Every transaction from the 2021–2025 historical worksheet and the 2026 Sales worksheet is classified together.",
         )
 
-        df_class_sales_all = df_sales[
-            df_sales.get('Is_2026_Sales', pd.Series(False, index=df_sales.index)).fillna(False)
-        ].copy()
-
-        # The new classification uses the sale transaction date, independently
-        # from the existing lead-cohort date filter further below.
+        # df_sales is the combined sales dataset. Historical rows keep Clean_Phone
+        # blank so the existing 2026 Leads Conversion logic remains unchanged;
+        # Classification_Phone brings the separate historical identifier into
+        # this classification-only view.
+        df_class_sales_all = df_sales.copy()
         if not df_class_sales_all.empty:
-            df_class_sales_all['Sale_Month_Display'] = (
-                pd.to_datetime(df_class_sales_all['Parsed_Date'], errors='coerce')
-                .dt.strftime('%b %Y')
+            class_is_2026 = df_class_sales_all.get(
+                'Is_2026_Sales', pd.Series(False, index=df_class_sales_all.index)
+            ).fillna(False).astype(bool)
+            df_class_sales_all['Classification_Data_Source'] = np.where(
+                class_is_2026, '2026 Sales', 'Historical Sales (2021–2025)'
             )
-            df_class_sales_all['Sale_Month'] = (
-                pd.to_datetime(df_class_sales_all['Parsed_Date'], errors='coerce')
-                .dt.to_period('M').dt.to_timestamp()
+
+            current_phones = (
+                df_class_sales_all.get('Clean_Phone', pd.Series('', index=df_class_sales_all.index))
+                .fillna('').astype(str).str.strip()
             )
+            historical_phones = (
+                df_class_sales_all.get('Repeat_Check_Phone', pd.Series('', index=df_class_sales_all.index))
+                .fillna('').astype(str).str.strip()
+            )
+            df_class_sales_all['Classification_Phone'] = np.where(
+                class_is_2026, current_phones, historical_phones
+            )
+            df_class_sales_all['Classification_Phone'] = (
+                pd.Series(df_class_sales_all['Classification_Phone'], index=df_class_sales_all.index)
+                .replace({'nan': '', 'None': '', 'NaN': ''})
+                .astype(str).str.strip()
+            )
+
+            # Count earlier accepted/live transactions for every record across
+            # the entire 2021–2026 timeline, not just for 2026 transactions.
+            # The stable row order breaks same-date ties consistently. A live
+            # transaction is not counted as its own previous sale.
+            df_class_sales_all['_classification_order'] = np.arange(len(df_class_sales_all))
+            df_class_sales_all['Prior_Sales_Count'] = 0
+            known_phone_mask = df_class_sales_all['Classification_Phone'].ne('')
+            for phone_value, phone_rows in df_class_sales_all.loc[known_phone_mask].groupby(
+                'Classification_Phone', sort=False
+            ):
+                ordered_rows = phone_rows.sort_values(
+                    ['Parsed_Date', '_classification_order'], kind='stable'
+                )
+                live_flags = ordered_rows['Cleaned_Payment_Status'].eq('Live').astype('int64').to_numpy()
+                previous_live_sales = np.cumsum(live_flags) - live_flags
+                df_class_sales_all.loc[ordered_rows.index, 'Prior_Sales_Count'] = previous_live_sales
+
+            # Historical reporting Month is authoritative for 2021–2025. The
+            # 2026 sales summary month follows its transaction date. Parsed_Date
+            # remains the date used by the date-range controls and detail view.
+            if 'Sales_Summary_Month' in df_class_sales_all.columns:
+                class_month = pd.to_datetime(
+                    df_class_sales_all['Sales_Summary_Month'], errors='coerce'
+                )
+            else:
+                class_month = pd.Series(pd.NaT, index=df_class_sales_all.index, dtype='datetime64[ns]')
+            if 'Parsed_Month' in df_class_sales_all.columns:
+                class_month = class_month.fillna(
+                    pd.to_datetime(df_class_sales_all['Parsed_Month'], errors='coerce')
+                )
+            parsed_sale_date = pd.to_datetime(df_class_sales_all['Parsed_Date'], errors='coerce')
+            class_month = class_month.fillna(
+                parsed_sale_date.dt.to_period('M').dt.to_timestamp()
+            )
+            df_class_sales_all['Sale_Month'] = class_month.dt.to_period('M').dt.to_timestamp()
+            df_class_sales_all['Sale_Month_Display'] = class_month.dt.strftime('%b %Y')
 
             sale_source_col = next(
                 (c for c in df_class_sales_all.columns if str(c).strip().casefold() == 'sale source'),
@@ -1957,27 +2008,31 @@ if is_ready:
             else:
                 sale_source_text = pd.Series('', index=df_class_sales_all.index, dtype='object')
 
-            # A Sale Source value is a Renewal only when it explicitly contains
-            # the term "Renewal" (case-insensitive; handles values such as
-            # "Aug 2025 Renewal data" and "June 2026 renewal sales").
-            is_renewal = sale_source_text.str.contains('renewal', case=False, regex=False)
+            # Renewal is assigned only to 2026 transactions whose Sale Source
+            # explicitly contains the word "Renewal". The historical worksheet
+            # is not inferred to contain renewals because the rule supplied for
+            # this category specifically refers to the 2026 Sale Source field.
+            is_renewal = class_is_2026 & sale_source_text.str.contains(
+                'renewal', case=False, regex=False, na=False
+            )
             has_prior_sale = pd.to_numeric(
-                df_class_sales_all.get('Prior_Sales_Count', 0), errors='coerce'
+                df_class_sales_all['Prior_Sales_Count'], errors='coerce'
             ).fillna(0).gt(0)
 
-            # Lead match is based on the full currently loaded Leads sheet and
-            # respects the Delhi/Ranchi branch selector above, but is independent
-            # of the lead-cohort date filter used by the original conversion view.
+            # The Leads worksheet is the 2026 lead cohort. Therefore only 2026
+            # transactions can be labelled Leads; older history is used to
+            # determine whether a later transaction is a repeat sale.
             class_leads = df_leads.copy()
             if selected_conv_source != 'All Sources':
                 class_leads = class_leads[class_leads['Mapped_Source'] == selected_conv_source]
             lead_phone_set = set(
-                class_leads['Clean_Phone'].fillna('').astype(str).unique()
-            ) - {'', 'nan', 'None'}
-            is_lead = df_class_sales_all['Clean_Phone'].fillna('').astype(str).isin(lead_phone_set)
+                class_leads['Clean_Phone'].fillna('').astype(str).str.strip().unique()
+            ) - {'', 'nan', 'None', 'NaN'}
+            is_lead = class_is_2026 & df_class_sales_all['Classification_Phone'].isin(lead_phone_set)
 
-            # Category priority makes the four groups mutually exclusive:
-            # Renewal marker -> repeat sale -> first sale linked to Leads -> other first sale.
+            # Mutually exclusive priority: explicit Renewal marker -> earlier
+            # accepted sale anywhere in 2021–2026 -> matching 2026 lead -> first
+            # recorded sale. This assigns categories to historical rows too.
             df_class_sales_all['Sale_Category'] = np.select(
                 [is_renewal, has_prior_sale, is_lead],
                 ['Renewal', 'Manual Paid', 'Leads'],
@@ -1985,6 +2040,9 @@ if is_ready:
             )
             df_class_sales_all['Sale_Source_Display'] = sale_source_text.replace('', '—')
 
+            # Independent date filtering applies to the entire 2021–2026 sales
+            # set, while the existing Lead Conversion filters below are kept
+            # separate and continue to operate on the 2026 lead cohort.
             df_class_sales_filtered = apply_tab_date_filter(
                 df_class_sales_all,
                 'Parsed_Date',
@@ -1995,41 +2053,42 @@ if is_ready:
             category_order = ['Leads', 'New Sale', 'Renewal', 'Manual Paid']
             category_counts = df_class_sales_filtered['Sale_Category'].value_counts().to_dict()
 
-            historical_class_mask = ~df_sales.get(
-                'Is_2026_Sales', pd.Series(False, index=df_sales.index)
-            ).fillna(False)
+            historical_class_mask = ~class_is_2026
             historical_rows_scanned = int(historical_class_mask.sum())
-            historical_phone_rows = (
-                int(df_sales.loc[historical_class_mask, 'Repeat_Check_Phone']
-                    .fillna('').astype(str).ne('').sum())
-                if 'Repeat_Check_Phone' in df_sales.columns else 0
+            historical_phone_rows = int(
+                df_class_sales_all.loc[historical_class_mask, 'Classification_Phone'].ne('').sum()
             )
             historical_live_phone_rows = int((
                 historical_class_mask
-                & df_sales.get('Cleaned_Payment_Status', pd.Series('', index=df_sales.index)).eq('Live')
-                & df_sales.get('Repeat_Check_Phone', pd.Series('', index=df_sales.index)).fillna('').astype(str).ne('')
+                & df_class_sales_all['Cleaned_Payment_Status'].eq('Live')
+                & df_class_sales_all['Classification_Phone'].ne('')
             ).sum())
-            historical_unique_phones = (
-                int(df_sales.loc[historical_class_mask, 'Repeat_Check_Phone']
-                    .fillna('').astype(str).replace('', np.nan).nunique())
-                if 'Repeat_Check_Phone' in df_sales.columns else 0
+            historical_unique_phones = int(
+                df_class_sales_all.loc[historical_class_mask, 'Classification_Phone']
+                .replace('', np.nan).nunique()
             )
-            if historical_phone_rows:
-                st.caption(
-                    f"Repeat-sale lookup uses the combined 2021–2026 history: "
-                    f"{historical_rows_scanned:,} historical (2021–2025) transactions scanned, "
-                    f"{historical_phone_rows:,} with usable phone numbers, "
-                    f"{historical_live_phone_rows:,} accepted/live transactions with phone numbers, "
-                    f"and {historical_unique_phones:,} distinct historical phone numbers, plus all 2026 sales. "
-                    "Only earlier accepted/live transactions count as a previous sale. Historical rows remain excluded "
-                    "from the 2026 Leads matching cohort."
-                )
-            else:
+            current_sales_rows = int(class_is_2026.sum())
+            unmatchable_phone_rows = int(df_class_sales_all['Classification_Phone'].eq('').sum())
+            st.caption(
+                f"Classification coverage: {historical_rows_scanned:,} historical (2021–2025) "
+                f"transactions + {current_sales_rows:,} 2026 transactions = "
+                f"{len(df_class_sales_all):,} transactions loaded. Historical phone coverage: "
+                f"{historical_phone_rows:,} rows with usable phones, including "
+                f"{historical_live_phone_rows:,} accepted/live rows and "
+                f"{historical_unique_phones:,} distinct phone numbers. "
+                f"{unmatchable_phone_rows:,} records across both datasets have no usable phone number."
+            )
+            if historical_rows_scanned and historical_phone_rows == 0:
                 st.warning(
-                    f"The historical sales source returned {historical_rows_scanned:,} rows but no usable phone numbers "
-                    "from its phone/mobile/contact columns. Manual Paid classification therefore cannot yet identify "
-                    "customers whose only earlier sale was in 2021–2025. Please verify the historical sheet's phone "
-                    "column heading and ensure those phone values are populated. 2026-to-2026 repeat detection still works."
+                    "No usable phone numbers were detected in the historical 2021–2025 sales data. "
+                    "Those historical records are included in the totals, but repeat-sale matching "
+                    "against them cannot be reliable until the historical phone column is mapped."
+                )
+            elif unmatchable_phone_rows:
+                st.info(
+                    "Records without a usable phone number are included in the category totals. "
+                    "They cannot be linked to another transaction, so they are treated as first-sale "
+                    "records unless a 2026 Renewal marker is present."
                 )
 
             class_cols = st.columns(6)
@@ -2044,11 +2103,11 @@ if is_ready:
             for metric_col, (metric_label, metric_value, metric_colour) in zip(class_cols, class_metrics):
                 if metric_label == 'Live Revenue':
                     metric_number = f"£{metric_value:,.2f}"
-                    metric_caption = 'Accepted / live transactions'
+                    metric_caption = 'Accepted / live transactions in filtered period'
                 else:
                     pct = (metric_value / class_total * 100) if class_total else 0.0
                     metric_number = f"{int(metric_value):,}"
-                    metric_caption = f"{pct:.1f}% of filtered sales"
+                    metric_caption = f"{pct:.1f}% of filtered 2021–2026 sales"
                 metric_col.markdown(
                     f'<div class="metric-box">'
                     f'<div class="metric-label">{metric_label}</div>'
@@ -2060,12 +2119,12 @@ if is_ready:
 
             section_header(
                 "Monthly Sales Classification",
-                "Category percentages are calculated against each month's 2026 sales transactions; prior-sale checks use both datasets.",
+                "Category percentages are calculated against all sales transactions in each reporting month from 2021 through 2026.",
             )
 
             if not df_class_sales_filtered.empty:
                 class_rows = []
-                monthly_class_groups = df_class_sales_filtered.groupby('Sale_Month', dropna=True)
+                monthly_class_groups = df_class_sales_filtered.dropna(subset=['Sale_Month']).groupby('Sale_Month')
                 for sale_month, month_frame in sorted(monthly_class_groups, key=lambda item: item[0], reverse=True):
                     month_total = len(month_frame)
                     row = {'Month': pd.Timestamp(sale_month).strftime('%b %Y')}
@@ -2098,10 +2157,10 @@ if is_ready:
                     column_config={
                         'Month': st.column_config.TextColumn('Month'),
                         'Total Sales': st.column_config.TextColumn('Total Sales'),
-                        'Leads': st.column_config.TextColumn('Leads', help='First sales matched to a phone number in the selected branch of the Leads sheet.'),
-                        'New Sale': st.column_config.TextColumn('New Sale', help='First recorded sale for the phone, not matched to the selected Leads sheet, and not marked as Renewal.'),
-                        'Renewal': st.column_config.TextColumn('Renewal', help='Sale Source contains the term Renewal, case-insensitively.'),
-                        'Manual Paid': st.column_config.TextColumn('Manual Paid', help='An earlier accepted/live sale exists for the phone and Sale Source does not contain Renewal.'),
+                        'Leads': st.column_config.TextColumn('Leads', help='First 2026 sales matched to a phone number in the selected branch of the Leads sheet, with no earlier accepted sale.'),
+                        'New Sale': st.column_config.TextColumn('New Sale', help='First recorded transaction for the phone across the available 2021–2026 history, not matched to the 2026 Leads sheet and not marked as Renewal.'),
+                        'Renewal': st.column_config.TextColumn('Renewal', help='2026 Sale Source contains the term Renewal, case-insensitively.'),
+                        'Manual Paid': st.column_config.TextColumn('Manual Paid', help='An earlier accepted/live sale exists for the phone in the 2021–2026 history and the current row is not marked as Renewal.'),
                         'Live': st.column_config.TextColumn('Live', help='Transactions with Payment Status classified as Live / Accepted.'),
                         'Cancelled': st.column_config.TextColumn('Cancelled'),
                         'Pending': st.column_config.TextColumn('Pending'),
@@ -2111,21 +2170,30 @@ if is_ready:
                     use_container_width=True,
                 )
 
-                with st.expander('View classified 2026 sales transactions'):
-                    detail_columns = []
-                    detail_rename = {}
-                    for column, label in [
-                        ('Parsed_Date', 'Sale Date'),
-                        ('Agent', 'Sales Agent'),
-                        (sale_source_col, 'Sale Source'),
-                        ('Sale_Category', 'Classification'),
-                        ('Prior_Sales_Count', 'Earlier Sales'),
-                        ('Cleaned_Payment_Status', 'Payment Status'),
-                        ('Parsed_Amount', 'Amount'),
-                    ]:
-                        if column and column in df_class_sales_filtered.columns and column not in detail_columns:
-                            detail_columns.append(column)
-                            detail_rename[column] = label
+                with st.expander('View classified 2021–2026 sales transactions'):
+                    detail_columns = [
+                        'Classification_Data_Source',
+                        'Parsed_Date',
+                        'Sale_Month_Display',
+                        'Agent',
+                        'Sale_Source_Display',
+                        'Sale_Category',
+                        'Prior_Sales_Count',
+                        'Cleaned_Payment_Status',
+                        'Parsed_Amount',
+                    ]
+                    detail_rename = {
+                        'Classification_Data_Source': 'Sales Dataset',
+                        'Parsed_Date': 'Sale Date',
+                        'Sale_Month_Display': 'Reporting Month',
+                        'Agent': 'Sales Agent',
+                        'Sale_Source_Display': 'Sale Source',
+                        'Sale_Category': 'Classification',
+                        'Prior_Sales_Count': 'Earlier Live Sales',
+                        'Cleaned_Payment_Status': 'Payment Status',
+                        'Parsed_Amount': 'Amount',
+                    }
+                    detail_columns = [c for c in detail_columns if c in df_class_sales_filtered.columns]
                     detail_frame = df_class_sales_filtered[detail_columns].copy().rename(columns=detail_rename)
                     st.dataframe(
                         detail_frame,
@@ -2138,9 +2206,9 @@ if is_ready:
                         height=420,
                     )
             else:
-                st.info('No 2026 sales transactions are available for the selected sale-date filter.')
+                st.info('No sales transactions are available for the selected sale-date filter.')
         else:
-            st.info('No 2026 sales records are available for classification.')
+            st.info('No historical or 2026 sales records are available for classification.')
 
         # Date filtering in the conversion workspace follows the lead cohort date,
         # matching the original Lead Month Filter behaviour.
